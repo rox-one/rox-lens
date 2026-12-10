@@ -1,0 +1,128 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Rox Lens settings</title>
+<style>
+  @font-face{font-family:'Rox Inter';src:url(fonts/inter-variable.woff2) format('woff2');font-weight:100 900;font-display:swap}
+  body{font:300 14px/1.6 'Rox Inter',Inter,-apple-system,system-ui,sans-serif;-webkit-font-smoothing:antialiased;max-width:760px;margin:32px auto;padding:0 24px;color:#18181b;background:#fafafa}
+  h1{display:flex;align-items:center;gap:12px;font-size:22px;font-weight:500;margin:0 0 8px;color:#000}
+  h1 img{width:32px;height:32px;border-radius:8px;box-shadow:0 0 0 1px rgba(0,0,0,.12)}
+  h2{font-size:15px;font-weight:500;margin:32px 0 8px;padding-top:16px;border-top:1px solid #e4e4e9;color:#000}
+  strong,b{font-weight:600}
+  .muted{color:#4a4b53;font-size:12.5px}
+  label{display:block;margin:12px 0 4px;font-weight:500;font-size:13px}
+  input[type=text],input[type=password],input[type=number],select,textarea{width:100%;box-sizing:border-box;padding:8px;border:1px solid #c4c4cc;border-radius:8px;font:inherit;background:#fff;color:inherit}
+  :focus-visible{outline:2px solid #000;outline-offset:2px}
+  textarea{min-height:120px}
+  .row{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+  .check{display:flex;gap:8px;align-items:center;font-weight:400;margin:6px 0}
+  button{padding:8px 16px;border-radius:8px;border:1px solid #c4c4cc;background:#fff;font:inherit;font-weight:500;cursor:pointer;margin:8px 8px 0 0}
+  button.primary{background:#111;color:#fff;border-color:#111}
+  .out{font-size:12.5px;margin-left:4px}
+  .ok{color:#137333}.bad{color:#c5221f}
+  kbd{font:12px ui-monospace,Menlo,monospace;background:#eee;border:1px solid #ddd;border-radius:4px;padding:0 5px}
+  table{border-collapse:collapse;font-size:13px}td{padding:3px 12px 3px 0}
+  .hide{display:none}
+</style>
+</head>
+<body>
+<h1><img src="icons/icon32.png" alt="" width="32" height="32">Rox Lens</h1>
+<div class="muted">Select text on any page and press a key. With prefetch on (below), text you select with the mouse or keyboard is sent for a TL;DR in advance; without it, nothing leaves the page until you press a key.</div>
+<table style="margin-top:12px">
+  <tr><td><kbd>/</kbd></td><td>show or hide the overlay (also <kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>L</kbd>, the toolbar icon, the right-click menu)</td></tr>
+  <tr><td><kbd>q</kbd></td><td>highlight + TL;DR, explanation, examples, use cases</td></tr>
+  <tr><td><kbd>w</kbd></td><td>highlight + how to adopt it in your projects and extract value</td></tr>
+  <tr><td><kbd>d</kbd> <kbd>b</kbd> <kbd>m</kbd></td><td>deep dive, breakdown, mind map</td></tr>
+  <tr><td><kbd>o</kbd></td><td>overview of the page (overlay open, nothing selected) or of the selection</td></tr>
+  <tr><td><kbd>s</kbd></td><td>save the selection (page or overlay) as a yellow highlight and send it to Slack</td></tr>
+  <tr><td><kbd>j</kbd> <kbd>k</kbd> <kbd>c</kbd> <kbd>x</kbd> <kbd>,</kbd></td><td>scroll, copy newest card, clear cards, open settings (pointer over the panel)</td></tr>
+  <tr><td><kbd>[</kbd> <kbd>]</kbd></td><td>dock the panel left or right (pointer over the panel)</td></tr>
+</table>
+
+<h2>Model</h2>
+<label for="preset">Provider</label>
+<select id="preset">
+  <option value="https://api.groq.com/openai/v1">Groq</option>
+  <option value="https://api.cerebras.ai/v1">Cerebras</option>
+  <option value="https://api.openai.com/v1">OpenAI</option>
+  <option value="https://openrouter.ai/api/v1">OpenRouter</option>
+  <option value="http://localhost:11434/v1">Ollama (local)</option>
+  <option value="custom">Custom OpenAI-compatible URL</option>
+</select>
+<label for="baseUrl">Base URL</label><input id="baseUrl" type="text">
+<div class="row">
+  <div><label for="model">Model</label><input id="model" type="text"></div>
+  <div><label for="temperature">Temperature</label><input id="temperature" type="number" min="0" max="1.5" step="0.1"></div>
+</div>
+<div class="row">
+  <div><label for="maxContextChars">Max page context, characters</label><input id="maxContextChars" type="number" min="4000" max="400000" step="1000"></div>
+  <div><label for="maxSectionTokens">Max tokens per section</label><input id="maxSectionTokens" type="number" min="256" max="16384" step="256"></div>
+</div>
+<div class="muted">Each card is written by 2 to 5 parallel requests, one per section. The selected text goes into each of them, so a large context costs proportionally more tokens.</div>
+<label class="check"><input id="prefetch" type="checkbox"> Prefetch: start TL;DR while text is selected, so <kbd>q</kbd> opens instantly (costs tokens on selections you never ask about)</label>
+<label for="apiKey">API key</label><input id="apiKey" type="password" autocomplete="off">
+<div class="muted">Stored in this browser only (chrome.storage.local). Custom URLs outside the listed hosts need a matching host permission in manifest.json.</div>
+<button id="testLLM">Test model</button><span id="llmOut" class="out"></span>
+
+<h2>Answers</h2>
+<label for="language">Language</label>
+<select id="language">
+  <option value="Russian">Russian (default)</option>
+  <option value="auto">Same as the selected text</option>
+  <option value="English">English</option>
+</select>
+<label class="check"><input id="autoSummary" type="checkbox"> Automatic two-column page summary on pages with real text (3 parallel requests per page; never sent to Slack)</label>
+<label for="profile">About me and my projects (used by <kbd>w</kbd>)</label>
+<textarea id="profile" placeholder="Role, stack, current projects with one line each, goals. Example:&#10;- Solo founder, TypeScript + Python&#10;- Project A: Chrome extension for research notes&#10;- Project B: Slack bot for team standups"></textarea>
+
+<h2>Slack</h2>
+<label for="slackMode">Delivery</label>
+<select id="slackMode">
+  <option value="off">Off</option>
+  <option value="webhook">Incoming webhook (simplest, one channel, no threads)</option>
+  <option value="bot">Bot token (AI answers thread under their highlight)</option>
+</select>
+<div id="webhookBox">
+  <label for="slackWebhook">Webhook URL</label><input id="slackWebhook" type="password" placeholder="https://hooks.slack.com/services/…">
+</div>
+<div id="botBox">
+  <div class="row">
+    <div><label for="slackToken">Bot token (xoxb-…, scope chat:write)</label><input id="slackToken" type="password"></div>
+    <div><label for="slackChannel">Channel ID (C…)</label><input id="slackChannel" type="text"></div>
+  </div>
+  <div class="muted">Invite the bot to the channel first: <code>/invite @your-bot</code>.</div>
+  <label class="check"><input id="threadReplies" type="checkbox"> Post AI answers and overlay snippets as thread replies</label>
+</div>
+<label class="check"><input id="sendHighlights" type="checkbox"> Send highlights</label>
+<label class="check"><input id="sendOverlays" type="checkbox"> Send generated answers</label>
+<label class="check"><input id="sendSnippets" type="checkbox"> Send text saved from the overlay with <kbd>s</kbd></label>
+<button id="testSlack">Send test message</button><span id="slackOut" class="out"></span>
+<div class="muted" style="margin-top:10px">Queue: <span id="queue">…</span>
+  <button id="retry">Retry failed</button><button id="clearQ">Clear queue</button></div>
+
+<h2>Overlay</h2>
+<div class="row">
+  <div><label for="opacity">Background opacity (0.6 to 1, lower hurts readability)</label><input id="opacity" type="number" min="0.6" max="1" step="0.05"></div>
+  <div><label for="width">Width, px (or drag the panel's inner edge)</label><input id="width" type="number" min="320" max="900" step="10"></div>
+</div>
+<div class="row">
+  <div><label for="theme">Theme</label>
+    <select id="theme">
+      <option value="auto">Auto (follow the system)</option>
+      <option value="dark">Dark</option>
+      <option value="light">Light</option>
+    </select></div>
+  <div><label for="dock">Dock side (or <kbd>[</kbd> <kbd>]</kbd> over the panel)</label>
+    <select id="dock">
+      <option value="right">Right</option>
+      <option value="left">Left</option>
+    </select></div>
+</div>
+
+<h2>Data</h2>
+<button id="export">Export highlights (JSON)</button>
+<div style="margin-top:22px"><button id="save" class="primary">Save</button><span id="saveOut" class="out"></span></div>
+<script src="options.js"></script>
+</body>
+</html>

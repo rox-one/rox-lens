@@ -1,0 +1,1 @@
+inter-variable.woff2: Inter 4.001 (Copyright 2016 The Inter Project Authors, https://github.com/rsms/inter), SIL Open Font License 1.1, subset to Latin + Cyrillic with the wght axis kept (100-900) and opsz pinned at 14.

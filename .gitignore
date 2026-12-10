@@ -1,0 +1,3 @@
+defaults.local.json
+node_modules/
+tests/overlay.png
