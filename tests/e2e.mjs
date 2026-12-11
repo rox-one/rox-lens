@@ -6,6 +6,7 @@ const OUT = new URL('.', import.meta.url).pathname;
 const hooks = [];
 const llmCalls = [];
 const ANSWER = '<think>hidden</think>## TL;DR\nCaching keeps **hot data** close: ++a cache is a faster copy of slow data++.\n==Latency drops== and [[abbr:TTL|time to live]] bounds *freshness*. A [[term:cache entry|stored value plus its expiry]] lives in [[entity:Redis|in-memory store]] and [[term:Redis|in-memory store]] behind `GET /users`. Plain [[term:latency]] stays plain.\n>> Margin note: TTL is the number of seconds a value stays valid.\n[[hl:green|Measured: 40 ms instead of 400 ms]]\n## Examples\n- Redis in front of Postgres\n  - TTL 60s\n- CDN for images\n';
+let failScope = '';
 
 const server = http.createServer((req, res) => {
   let body = '';
@@ -16,13 +17,19 @@ const server = http.createServer((req, res) => {
       return res.end(`<html><head><title>Test page</title></head><body><article><p id="p">Caching stores frequently used data in fast memory so repeated reads avoid slow storage.</p><input id="i"></article></body></html>`);
     }
     if (req.url === '/article') {
-      // Over 1500 characters of text: the automatic page summary must open the panel.
+      // Over 1500 characters of text: the automatic page summary must badge the pill.
       const para = '<p>Caching stores frequently used data in fast memory so repeated reads avoid slow storage. A cache trades freshness for speed, so every entry needs an expiry rule and an invalidation path.</p>';
       res.setHeader('Content-Type', 'text/html');
       return res.end(`<html><head><title>Article page</title></head><body><article>${para.repeat(12)}</article></body></html>`);
     }
+    if (req.url.startsWith('/fail')) {
+      const u = new URL(req.url, 'http://127.0.0.1:8765');
+      failScope = u.searchParams.has('off') ? '' : (u.searchParams.get('scope') || '');
+      return res.end('ok');
+    }
     if (req.url === '/v1/chat/completions') {
       llmCalls.push(JSON.parse(body));
+      if (failScope && body.includes(failScope)) { res.statusCode = 500; return res.end('scoped failure'); }
       res.setHeader('Content-Type', 'text/event-stream');
       for (const piece of ANSWER.match(/[\s\S]{1,12}/g)) {
         res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: piece } }] })}\n\n`);
@@ -53,7 +60,7 @@ try {
     /^rox-api-key-\w{20,}/.test(defaults.apiKey) && defaults.slackMode === 'bot' &&
     /^xoxb-\d+-\d+-/.test(defaults.slackToken) && defaults.slackChannel === 'C0CRCNG261K',
     `base=${defaults.baseUrl} model=${defaults.model} key=${defaults.apiKey ? 'set' : 'empty'} slack=${defaults.slackMode}/${defaults.slackChannel}`);
-  check('manifest 0.2.0 allows api.rox.one', manifest.version === '0.2.0' && manifest.host_permissions.includes('https://api.rox.one/*'), manifest.version);
+  check('manifest 0.4.0 allows api.rox.one', manifest.version === '0.4.0' && manifest.host_permissions.includes('https://api.rox.one/*'), manifest.version);
 
   // The settings surface, not only getSettings(), must show the new defaults.
   const extId = await sw.evaluate(() => chrome.runtime.id);
@@ -139,29 +146,41 @@ try {
       plainTerm: (() => { const t = r.querySelector('.card .term:not([data-tip])'); return t ? getComputedStyle(t).borderBottomStyle : null; })()
     };
   })()`);
-  check('70/30 two columns with 10pt main and 6pt notes',
-    Math.abs(layout.ratio - 0.7) < 0.02 && layout.mainFont === '13.3333px' && layout.sideFont === '8px' && layout.sideHeads === 0,
+  check('70/30 two columns with 10pt main and 8pt notes',
+    Math.abs(layout.ratio - 0.7) < 0.02 && layout.mainFont === '13.3333px' && layout.sideFont === '10.6667px' && layout.sideHeads === 0,
     JSON.stringify(layout));
   check('margin notes and glossary fill the right column',
     layout.notes === 1 && /Margin note: TTL/.test(await shadow(`r.querySelector('.card .side .note')?.textContent || ''`)) && layout.gloss >= 2 &&
     layout.notesH === 'Заметки' && layout.noteTags >= 1 && new Set(layout.glossNames).size === layout.glossNames.length, `notes=${layout.notes} gloss=${layout.gloss} names=${layout.glossNames.join('|')}`);
-  check('card toolbar is visible at rest with 5 icon buttons; status stays lowercase',
-    Math.abs(parseFloat(layout.toolbar.opacity) - 0.62) < 0.02 && layout.toolbar.events === 'auto' && layout.toolbar.buttons === 5 &&
-    layout.toolbar.labels.every((d) => d === 'none') && layout.statusTransform === 'none', JSON.stringify(layout.toolbar));
+  check('card toolbar is a visible labeled row with 5 buttons; status stays lowercase',
+    Math.abs(parseFloat(layout.toolbar.opacity) - 0.85) < 0.02 && layout.toolbar.events === 'auto' && layout.toolbar.buttons === 5 &&
+    layout.toolbar.labels.every((d) => d !== 'none') && layout.statusTransform === 'none', JSON.stringify(layout.toolbar));
   check('a definition-less term has no fake dotted affordance', layout.plainTerm === 'none', String(layout.plainTerm));
   check('rich formatting: bold, italic, underline, code, colored highlight, key mark',
     layout.strong > 0 && layout.em > 0 && layout.u > 0 && layout.code > 0 && layout.green > 0 && layout.key > 0, JSON.stringify(layout));
   check('tooltip carriers: term, abbr and entity',
     layout.term > 0 && layout.abbr > 0 && layout.ent > 0, `term=${layout.term} abbr=${layout.abbr} ent=${layout.ent}`);
 
-  // The fixed tooltip layer appears on hover and is not clipped by the card.
+  // The compact footer names no settings or docking; the empty-state keys list documents both.
+  // Pill and badge shapes come from computed style, so hidden-DOM queries are fine.
+  const chromeBits = await shadow(`(() => ({ foot: r.querySelector('footer').textContent, keys: r.querySelector('.keys').textContent,
+    radius: getComputedStyle(r.querySelector('.card .meta b')).borderRadius, kbd: getComputedStyle(r.querySelector('.keys kbd')).fontSize }))()`);
+  check('footer stays compact while the keys list documents settings and docking',
+    !/настройки/.test(chromeBits.foot) && !/влево/.test(chromeBits.foot) && /настройки/.test(chromeBits.keys) && /влево\/вправо/.test(chromeBits.keys),
+    `foot=${chromeBits.foot.slice(0, 60)} keys=${chromeBits.keys.slice(0, 80)}`);
+  check('meta label is a 999px pill; keys kbd set at 12px',
+    chromeBits.radius === '999px' && chromeBits.kbd === '12px', `radius=${chromeBits.radius} kbd=${chromeBits.kbd}`);
+
+  // The fixed tooltip layer appears on hover (after a 250ms delay) and is not clipped by the card.
   const tipAt = await shadow(`(() => { const b = r.querySelector('.card .term[data-tip]').getBoundingClientRect(); return { x: b.x + b.width / 2, y: b.y + b.height / 2 }; })()`);
   await page.mouse.move(tipAt.x, tipAt.y);
+  const tipEarly = await shadow(`r.querySelector('#lens-tip').classList.contains('on')`);
   const tipShown = await waitFor(() => shadow(`(() => { const t = r.querySelector('#lens-tip'); return t.classList.contains('on') && t.textContent.length > 0; })()`), 2000);
   const tip = await shadow(`(() => { const t = r.querySelector('#lens-tip'); return { text: t.textContent, fixed: getComputedStyle(t).position }; })()`);
   await page.mouse.move(8, 8);
   const tipHidden = await waitFor(() => shadow(`!r.querySelector('#lens-tip').classList.contains('on')`), 2000);
-  check('hovering a term shows the fixed tooltip with its definition', tipShown && tipHidden && tip.fixed === 'fixed' && /stored value plus its expiry/.test(tip.text), JSON.stringify(tip));
+  check('hovering a term shows the fixed tooltip with its definition (after a 250ms delay)',
+    !tipEarly && tipShown && tipHidden && tip.fixed === 'fixed' && /stored value plus its expiry/.test(tip.text), JSON.stringify(tip));
   check('page highlight added', await page.evaluate(() => CSS.highlights.get('lens-hl')?.size === 1));
 
   // Branding: header name and domain, logo served from the extension, Inter registered on the document.
@@ -180,7 +199,7 @@ try {
   const fontUse = await shadow(`(() => { const cs = getComputedStyle(r.querySelector('.panel')); return { family: cs.fontFamily, weight: cs.fontWeight }; })()`);
   check('document.fonts has a loaded "Rox Inter" face and the overlay uses it at 300',
     fontMain && /^"?'?Rox Inter/.test(fontUse.family) && fontUse.weight === '300', JSON.stringify(fontUse));
-  check('q runs 4 parallel section requests with voice', llmCalls.length === 4 && llmCalls.every((c) => /^Ты — спокойный, профессиональный и доказательный помощник/.test(c.messages[0].content) && /Пиши только на языке: русский/.test(c.messages[0].content)) && /Ты пишешь ОДИН раздел[^]*«TL;DR»/.test(llmCalls[0].messages[0].content));
+  check('q runs 4 parallel section requests with voice', llmCalls.length === 4 && llmCalls.every((c) => /^Ты — спокойный, профессиональный и доказательный помощник/.test(c.messages[0].content) && /Пиши только на языке: русский/.test(c.messages[0].content)) && /ТОЛЬКО раздел[^]*«TL;DR»/.test(llmCalls[0].messages[0].content) && /владеет: суть и действие/.test(llmCalls[0].messages[0].content));
   check('selection + context sent', /<selected_text>\nCaching stores frequently used data in fast mem\n<\/selected_text>/.test(llmCalls[0]?.messages[1].content) && /<surrounding_text>\nCaching stores/.test(llmCalls[0]?.messages[1].content), llmCalls[0]?.messages[1].content.slice(0, 200).replace(/\n/g, ' | '));
   await waitFor(() => hooks.length >= 2);
   check('slack: highlight then overlay', hooks[0]?.text?.startsWith('Highlight') && hooks[1]?.text?.startsWith('TL;DR'), JSON.stringify(hooks.map((h) => h.text)));
@@ -210,7 +229,7 @@ try {
   await page.evaluate(() => getSelection().removeAllRanges());
   await page.keyboard.press('o');
   await waitFor(() => llmCalls.length === 6);
-  check('o makes page overview in 2 parallel sections', llmCalls.length === 6 && /Ты пишешь ОДИН раздел[^]*«TL;DR и главное»/.test(llmCalls[4]?.messages[0].content || ''));
+  check('o makes page overview in 2 parallel sections', llmCalls.length === 6 && /ТОЛЬКО раздел[^]*«TL;DR и главное»/.test(llmCalls[4]?.messages[0].content || '') && /владеет: факты/.test(llmCalls[4]?.messages[0].content || ''));
   await waitFor(() => shadow(`/s$/.test(r.querySelector('.status').textContent)`));
   await page.screenshot({ path: `${OUT}/overlay.png` });
 
@@ -262,16 +281,43 @@ try {
     optTab ? `${optTab.url()} top=${Math.round(anchorState.top)}` : 'no tab');
   if (optTab) await optTab.close();
 
-  // B: Again regenerates the newest card (Russian-layout TL;DR, already in the session cache) with fresh calls.
+  // B: Again regenerates the newest card in place (Russian-layout TL;DR): the same element,
+  // the same card count, 4 fresh calls, and a real duration rather than "из кэша".
   const callsB = llmCalls.length;
   const cardsB = await shadow(`r.querySelectorAll('.card').length`);
+  await isolated(`(r.querySelector('.card').dataset.t = 'again', true)`);
   const againBtn = await center('.card .tools [data-act=again]');
   await page.mouse.move(againBtn.x, againBtn.y);
   await page.waitForTimeout(150);
   await page.mouse.click(againBtn.x, againBtn.y);
-  const againOk = await waitFor(async () => llmCalls.length === callsB + 4 && (await shadow(`r.querySelectorAll('.card').length`)) === cardsB + 1 && (await newestDone()));
-  const againStatus = await shadow(`r.querySelector('.card .status').textContent`);
-  check('B: Again adds a card and makes 4 fresh (uncached) LLM calls', againOk && againStatus !== 'из кэша', `calls +${llmCalls.length - callsB}, status ${againStatus}`);
+  const againOk = await waitFor(async () => llmCalls.length === callsB + 4 && (await shadow(`r.querySelectorAll('.card').length`)) === cardsB && (await newestDone()));
+  const againState = await shadow(`({ status: r.querySelector('.card .status').textContent, mark: r.querySelector('.card').dataset.t })`);
+  check('B: Again reuses the same card in place with 4 fresh (uncached) LLM calls',
+    againOk && againState.mark === 'again' && againState.status !== 'из кэша', `calls +${llmCalls.length - callsB}, status ${againState.status}, same=${againState.mark === 'again'}`);
+
+  // Partial retry: arming failScope fails exactly the «Где пригодится» section (other sections
+  // only mention that title in their others-list, without the ТОЛЬКО раздел «…» wrapper).
+  // All counts relative; arm/disarm go through node fetch, not the page.
+  const SCOPE = 'ТОЛЬКО раздел «Где пригодится»';
+  await fetch(`http://127.0.0.1:8765/fail?scope=${encodeURIComponent(SCOPE)}`);
+  const callsP = llmCalls.length;
+  await page.evaluate(() => { const p = document.getElementById('p').firstChild; getSelection().setBaseAndExtent(p, 0, p, p.length); });
+  await page.keyboard.press('q');
+  const partialOk = await waitFor(async () => llmCalls.length === callsP + 4 && (await newestDone()));
+  const partial = await shadow(`(() => { const c = r.querySelector('.card'); return { status: c.querySelector('.status').textContent,
+    err: c.querySelector('.err')?.textContent || '', heads: [...c.querySelectorAll('.body h4')].map((h) => h.textContent) }; })()`);
+  check('partial: one failed section still finishes the card, error names Где пригодится (+4 calls)',
+    partialOk && partial.status !== 'из кэша' && /Где пригодится/.test(partial.err) && partial.heads.filter((h) => ['TL;DR', 'Что это значит', 'Примеры', 'Где пригодится'].includes(h)).length === 4,
+    `status=${partial.status} err=${partial.err.slice(0, 60)} heads=${partial.heads.join('|')}`);
+  await fetch('http://127.0.0.1:8765/fail?off=1');
+  const callsR = llmCalls.length;
+  const retryBtn = await center('.card .tools [data-act=again]');
+  await page.mouse.click(retryBtn.x, retryBtn.y);
+  const retryOk = await waitFor(async () => llmCalls.length === callsR + 1 && (await newestDone()));
+  const retried = await shadow(`(() => { const c = r.querySelector('.card'); return { err: !!c.querySelector('.err'),
+    heads: [...c.querySelectorAll('.body h4')].map((h) => h.textContent) }; })()`);
+  check('partial: Again retries exactly the failed section (+1 call), error gone, 4 heads',
+    retryOk && !retried.err && retried.heads.filter((h) => ['TL;DR', 'Что это значит', 'Примеры', 'Где пригодится'].includes(h)).length === 4, `calls +${llmCalls.length - callsR} heads=${retried.heads.join('|')}`);
 
   // C: follow-up question. Typed with trusted input; q and s inside the text must not trigger Lens keys.
   const callsC = llmCalls.length;
@@ -290,6 +336,22 @@ try {
     askSent && askLabel === 'Ответ' && askCleared && escOk &&
     /<question>\nIs a quick TTL safe\?\n<\/question>/.test(askMsg) && /<card>\n[^]*hot data[^]*<\/card>/.test(askMsg) && /<page_text>\nCaching stores/.test(askMsg),
     `label=${askLabel} cleared=${askCleared} esc=${escOk} ${askMsg.slice(0, 120).replace(/\n/g, ' | ')}`);
+
+  // Ask targeting: clicking a card body retargets the follow-up input ("Отвечаю по карточке: …").
+  // DOM-only: no new LLM calls. The 2nd card is the retried TL;DR, the newest is the Ответ.
+  const callsT = llmCalls.length;
+  await isolated(`(r.querySelectorAll('.card')[1].scrollIntoView({block:'center',behavior:'instant'}), true)`);
+  await waitFor(() => shadow(`(() => { const b = r.querySelectorAll('.card')[1].getBoundingClientRect(); return b.top >= 0 && b.bottom <= innerHeight; })()`), 3000);
+  const secondBody = await shadow(`(() => { const b = r.querySelectorAll('.card')[1].querySelector('.body').getBoundingClientRect(); return { x: b.x + b.width / 2, y: b.y + b.height / 2 }; })()`);
+  await page.mouse.click(secondBody.x, secondBody.y);
+  const titleSecond = await shadow(`r.querySelector('.ask input').title`);
+  const newestLabel = await shadow(`r.querySelector('.card .meta b').textContent`);
+  const newestBox = await shadow(`(() => { const b = r.querySelector('.card').querySelector('.body').getBoundingClientRect(); return { x: b.x + b.width / 2, y: b.y + b.height / 2 }; })()`);
+  await page.mouse.click(newestBox.x, newestBox.y);
+  const titleNewest = await shadow(`r.querySelector('.ask input').title`);
+  check('ask input targets the clicked card (Отвечаю по карточке), no LLM calls',
+    /TL;DR/.test(titleSecond) && titleNewest.includes(newestLabel) && newestLabel === 'Ответ' && llmCalls.length === callsT,
+    `second=${titleSecond} newest=${titleNewest}`);
 
   // G: clicking the quote scrolls to the page text and flashes it for 900 ms.
   const src = await center('.card .src[role=button]');
@@ -334,7 +396,7 @@ try {
   const light = await waitFor(() => shadow(`r.querySelector('.lens').classList.contains('t-light') && getComputedStyle(r.querySelector('.panel')).color === 'rgb(29, 29, 34)'`), 3000);
   check('A: theme light applies light tokens', light);
 
-  // Type sizes come from settings; defaults stay 10pt/6pt.
+  // Type sizes come from settings; defaults stay 10pt/8pt.
   const setSizes = async (mainPt, sidePt) => {
     await sw.evaluate(async ({ mainPt: m, sidePt: s }) => {
       const { settings } = await chrome.storage.local.get('settings');
@@ -346,9 +408,25 @@ try {
   await setSizes(11, 7);
   const scaled = await waitFor(() => shadow(`Math.abs(parseFloat(getComputedStyle(r.querySelector('.card .body')).fontSize) - 14.6667) < 0.01 && Math.abs(parseFloat(getComputedStyle(r.querySelector('.card .side')).fontSize) - 9.33333) < 0.01`), 3000);
   check('type size settings scale main and notes', scaled, await shadow(`getComputedStyle(r.querySelector('.card .body')).fontSize + '/' + getComputedStyle(r.querySelector('.card .side')).fontSize`));
-  await setSizes(10, 6);
-  const sizeBack = await waitFor(() => shadow(`Math.abs(parseFloat(getComputedStyle(r.querySelector('.card .body')).fontSize) - 13.3333) < 0.01 && Math.abs(parseFloat(getComputedStyle(r.querySelector('.card .side')).fontSize) - 8) < 0.01`), 3000);
-  check('type sizes return to 10pt/6pt', sizeBack);
+  await setSizes(10, 8);
+  const sizeBack = await waitFor(() => shadow(`Math.abs(parseFloat(getComputedStyle(r.querySelector('.card .body')).fontSize) - 13.3333) < 0.01 && Math.abs(parseFloat(getComputedStyle(r.querySelector('.card .side')).fontSize) - 10.6667) < 0.01`), 3000);
+  check('type sizes return to 10pt/8pt', sizeBack);
+
+  // Narrow panel (container <=560px) stacks .cols to one track; the side drops below with a 10px gap.
+  const setWidth = async (w) => {
+    await sw.evaluate(async (width) => {
+      const { settings } = await chrome.storage.local.get('settings');
+      await chrome.storage.local.set({ settings: { ...settings, width } });
+    }, w);
+    await page.keyboard.press('/');
+    await page.keyboard.press('/');
+  };
+  await setWidth(480);
+  const stacked = await waitFor(() => shadow(`(() => { const c = r.querySelector('.card .cols'); const s = r.querySelector('.card .side'); if (!c || !s) return false; const tracks = getComputedStyle(c).gridTemplateColumns.split(' ').filter(Boolean); return tracks.length === 1 && getComputedStyle(s).marginTop === '10px'; })()`), 3000);
+  const stackedInfo = await shadow(`(() => { const c = r.querySelector('.card .cols'); const s = r.querySelector('.card .side'); return c ? getComputedStyle(c).gridTemplateColumns + ' / ' + getComputedStyle(s).marginTop : 'no card'; })()`);
+  check('narrow panel stacks .cols to one track with 10px side margin', stacked, stackedInfo);
+  await setWidth(580);
+  await waitFor(() => shadow(`getComputedStyle(r.querySelector('.card .cols')).gridTemplateColumns.split(' ').filter(Boolean).length === 2`), 3000);
 
   // Header hide button hides the panel like /; / brings it back.
   const hideBtn = await center('.hbtn[data-act=hide]');
@@ -361,22 +439,28 @@ try {
   // E: automatic page summary. Hide the panel first (persisted), then open a page with >=1500 chars of text.
   await page.keyboard.press('/');
   const hiddenBefore = await waitFor(async () => !(await shadow(`r.querySelector('.panel').classList.contains('on')`)), 2000);
-  // Earlier cards (Again, Ответ) are still queued for Slack; let the outbox drain before counting.
+  // Earlier cards (partial retry, Ответ) are still queued for Slack; let the outbox drain before counting.
   const drainedE = await waitFor(() => sw.evaluate(async () => (await chrome.storage.local.get('outbox')).outbox?.length === 0), 15000);
   await page.waitForTimeout(300);
   const callsE = llmCalls.length;
   const hooksE = hooks.length;
   await page.goto('http://127.0.0.1:8765/article');
-  const summaryDone = await waitFor(() => shadow(`(() => { const c = r && r.querySelector('.card'); return !!c && c.querySelector('.meta b')?.textContent === 'Сводка страницы' && /s$/.test(c.querySelector('.status').textContent); })()`), 10000);
+  // The panel stays closed; the pill badges instead. Up to 10s for the summary to stream.
+  const badgeOk = await waitFor(() => shadow(`r && !r.querySelector('.panel').classList.contains('on') && r.querySelector('.pill').classList.contains('ready') && [...r.querySelectorAll('.card')].some((c) => c.querySelector('.meta b')?.textContent === 'Сводка страницы')`), 10000);
+  const pillBtn = await center('.pill');
+  await page.mouse.click(pillBtn.x, pillBtn.y);
+  const openedByBadge = await waitFor(() => shadow(`r.querySelector('.panel').classList.contains('on')`), 3000);
+  const summaryDone = await waitFor(newestDone, 10000);
   const summary = await shadow(`(() => { const c = r.querySelector('.card'); const cols = c.querySelector('.body .cols');
     return { open: r.querySelector('.panel').classList.contains('on'), label: c.querySelector('.meta b')?.textContent,
       cols: cols ? cols.querySelectorAll(':scope > .col').length : 0,
       mainHead: cols?.querySelector('.col.main h4')?.textContent, sideHead: cols?.querySelector('.col.side h4')?.textContent,
-      notes: cols?.querySelectorAll('.col.side .note').length || 0 }; })()`);
+      notes: cols?.querySelectorAll('.col.side .note').length || 0,
+      main: cols?.querySelector('.col.main')?.textContent || '' }; })()`);
   await page.waitForTimeout(1500); // give the Slack outbox time to post anything it would post
-  check('E: >=1500-char article auto-opens a Сводка страницы card with 2 .col columns, 3 calls, no Slack message',
-    hiddenBefore && drainedE && summaryDone && summary.open && summary.cols === 2 && summary.mainHead === 'Главное' && summary.sideHead === 'Что это значит' && summary.notes > 0 && llmCalls.length === callsE + 3 && hooks.length === hooksE,
-    `hidden=${hiddenBefore} done=${summaryDone} ${JSON.stringify(summary)} calls +${llmCalls.length - callsE} new hooks ${JSON.stringify(hooks.slice(hooksE).map((h) => h.text.slice(0, 30)))}`);
+  check('E: >=1500-char article badges the pill instead of opening; click opens a Сводка страницы card, 3 calls, no Slack message',
+    hiddenBefore && drainedE && badgeOk && openedByBadge && summaryDone && summary.open && summary.cols === 2 && summary.mainHead === 'Главное' && summary.sideHead === 'Что это значит' && summary.notes === 0 && /Margin note: TTL/.test(summary.main) && llmCalls.length === callsE + 3 && hooks.length === hooksE,
+    `hidden=${hiddenBefore} badge=${badgeOk} opened=${openedByBadge} done=${summaryDone} ${JSON.stringify(summary)} calls +${llmCalls.length - callsE} new hooks ${JSON.stringify(hooks.slice(hooksE).map((h) => h.text.slice(0, 30)))}`);
 
   // Card close: the toolbar ✕ removes the card; with no cards left the empty state returns.
   const cardsBefore = await shadow(`r.querySelectorAll('.card').length`);
@@ -388,8 +472,116 @@ try {
   const closed = await waitFor(() => shadow(`r.querySelectorAll('.card').length === ${cardsBefore - 1}`), 2000);
   const emptyBack = await shadow(`getComputedStyle(r.querySelector('.empty')).display !== 'none'`);
   check('card ✕ removes the card and the empty state returns', cardsBefore === 1 && closed && emptyBack, `before=${cardsBefore} closed=${closed} empty=${emptyBack}`);
-  const legend = await shadow(`(() => { const l = r.querySelector('.empty .legend'); return l ? l.textContent.replace(/\\s+/g, ' ') : ''; })()`);
+  const legend = await shadow(`(() => { const l = r.querySelector('.empty .legend'); return l ? l.textContent.replace(/\s+/g, ' ') : ''; })()`);
   check('empty state explains marks, notes and tooltips', /важное/.test(legend) && /термин или аббревиатура/.test(legend) && /заметка на полях/.test(legend), legend);
+
+  // ---- Service-worker unit checks: background.js top-level functions run in the worker. ----
+  const cleanRes = await sw.evaluate(() => [
+    cleanSection('## Главное\nBody', 'Главное'),
+    cleanSection('**Главное:**\nBody', 'Главное'),
+    cleanSection('Главное:\nBody', 'Главное'),
+    cleanSection('Выяснилось:\n- a', 'Что делать и что выяснилось'),
+    cleanSection('Глав:\nBody', 'Главное'),
+    cleanSection('plain body', 'Главное')
+  ]);
+  check('sw cleanSection strips repeated titles and keeps real body', cleanRes[0] === 'Body' && cleanRes[1] === 'Body' && cleanRes[2] === 'Body' && /- a/.test(cleanRes[3]) && /Body/.test(cleanRes[4]) && cleanRes[5] === 'plain body', JSON.stringify(cleanRes));
+  const mrOut = await sw.evaluate(() => mdToMrkdwn('**жирно** и *оговорка*, ++опр++, [[hl:red|риск]], ==ключ==, `код`'));
+  check('sw mdToMrkdwn golden converts bold, italic, red highlight and key', mrOut.includes('*жирно*') && mrOut.includes('_оговорка_') && mrOut.includes('⚠️ *риск*') && mrOut.includes('*ключ* 🔑') && !/\*оговорка\*/.test(mrOut), mrOut);
+  const bmScope = await sw.evaluate(async () => {
+    const s = await getSettings();
+    const sel = 'текст '.repeat(200);
+    const page0 = buildMessages(s, { mode: 'page', selection: sel, page: { title: 'T', url: 'http://example.com/' } }, 0)[0].content;
+    const page1 = buildMessages(s, { mode: 'page', selection: sel, page: { title: 'T', url: 'http://example.com/' } }, 1)[0].content;
+    const ask = buildMessages(s, { mode: 'ask', selection: 'вопрос?', card: 'карточка', context: 'страница' }, 0)[0].content;
+    return { page0, page1, ask };
+  });
+  check('sw buildMessages scopes page sections and ask fallback', /ТОЛЬКО раздел/.test(bmScope.page0) && /см. «Главное»/.test(bmScope.page1) && /в тексте и карточке этого нет/.test(bmScope.ask), `page0=${bmScope.page0.slice(0, 120).replace(/\n/g, ' | ')} ask=${bmScope.ask.slice(0, 120).replace(/\n/g, ' | ')}`);
+  const ckRes = await sw.evaluate(async () => {
+    const s = await getSettings();
+    const req = { mode: 'quick', selection: 'sel', context: 'ctx', page: { url: 'http://x/', title: 'T' } };
+    const k1 = await cacheKey(s, req);
+    const k2 = await cacheKey(s, req);
+    const kT = await cacheKey({ ...s, temperature: Number(s.temperature) + 1 }, req);
+    const kC = await cacheKey(s, { ...req, context: 'other' });
+    return { k1, k2, kT, kC };
+  });
+  check('sw cacheKey v4 prefix is stable and varies with temperature and context', ckRes.k1 === ckRes.k2 && ckRes.k1.startsWith('c:') && ckRes.kT !== ckRes.k1 && ckRes.kC !== ckRes.k1, JSON.stringify(ckRes));
+  // An overlay whose highlight is still queued waits for the parent thread instead of posting.
+  const deferRes = await sw.evaluate(async () => {
+    await chrome.storage.local.set({ outbox: [{ kind: 'highlight', highlightId: 'p1', text: 'h', page: {}, qid: 'q1', attempts: 0, nextAt: 0, at: Date.now() }], outboxDead: [] });
+    const r = await deliver({ kind: 'overlay', mode: 'quick', text: 't', source: 's', page: {}, parentId: 'p1' }, { slackMode: 'bot', slackToken: 'x', slackChannel: 'C', threadReplies: true });
+    await chrome.storage.local.set({ outbox: [] });
+    return r;
+  });
+  check('sw deliver defers an overlay whose highlight is still queued', deferRes?.defer === true, JSON.stringify(deferRes));
+  const truncRes = await sw.evaluate(() => {
+    const p = buildPayload({ kind: 'overlay', mode: 'quick', text: ('P' + 'x'.repeat(3000) + '\n\n').repeat(60), source: 's', page: { url: 'http://e/', title: 't' } });
+    return p.blocks.at(-1).text.text.slice(-60);
+  });
+  check('sw buildPayload caps a huge overlay with a truncation note', /\(truncated, see panel\)/.test(truncRes), truncRes);
+
+  // ---- Options queue: pause, resume on save, drop. Runs on /article after the legend check. ----
+  await sw.evaluate(async () => {
+    const st = (await chrome.storage.local.get('settings')).settings || {};
+    await chrome.storage.local.set({ settings: { ...st, baseUrl: 'http://127.0.0.1:8765/v1', apiKey: 'test', model: 'm', slackMode: 'webhook', slackWebhook: 'http://127.0.0.1:8765/missing' } });
+  });
+  const hooksQ = hooks.length;
+  await page.evaluate(() => { const p = document.querySelector('article p').firstChild; getSelection().setBaseAndExtent(p, 0, p, 30); });
+  await page.keyboard.press('s');
+  const pausedOk = await waitFor(() => sw.evaluate(async () => {
+    const { outbox = [] } = await chrome.storage.local.get('outbox');
+    return outbox.length === 1 && /paused/.test(outbox[0].lastError || '');
+  }), 8000);
+  check('queue: webhook 404 pauses the highlight in the outbox, nothing posted', pausedOk && hooks.length === hooksQ, `paused=${pausedOk} hooks +${hooks.length - hooksQ}`);
+  const extId2 = await sw.evaluate(() => chrome.runtime.id);
+  const opt2 = await ctx.newPage();
+  await opt2.goto(`chrome-extension://${extId2}/options.html`);
+  const rowShown = await waitFor(async () => /highlight/.test(await opt2.evaluate(() => document.getElementById('queueList')?.textContent || '')), 8000);
+  const rowText = await opt2.evaluate(() => document.getElementById('queueList')?.textContent || '');
+  check('queue: options queueList shows the paused highlight with its error', rowShown && /paused|404/.test(rowText), rowText.slice(0, 160));
+  await opt2.fill('#slackWebhook', 'http://127.0.0.1:8765/hook');
+  await opt2.click('#save'); // fires settingsSaved, which auto-flushes the queue
+  const flushedOk = await waitFor(() => sw.evaluate(async () => (await chrome.storage.local.get('outbox')).outbox?.length === 0), 15000);
+  await opt2.reload();
+  const listEmpty = await waitFor(async () => (await opt2.evaluate(() => document.getElementById('queueList')?.textContent || '')) === '', 8000);
+  check('queue: fixing the webhook in options and saving auto-flushes (+1 hook, list empties)',
+    flushedOk && hooks.length === hooksQ + 1 && listEmpty, `flushed=${flushedOk} hooks +${hooks.length - hooksQ} empty=${listEmpty}`);
+  // Pause a second item the same way, then Drop it from the list.
+  const hooksD = hooks.length;
+  await sw.evaluate(async () => {
+    const st = (await chrome.storage.local.get('settings')).settings || {};
+    await chrome.storage.local.set({ settings: { ...st, slackWebhook: 'http://127.0.0.1:8765/missing' } });
+  });
+  await page.evaluate(() => { const p = document.querySelector('article p').firstChild; getSelection().setBaseAndExtent(p, 10, p, 50); });
+  await page.keyboard.press('s');
+  const paused2 = await waitFor(() => sw.evaluate(async () => (await chrome.storage.local.get('outbox')).outbox?.length === 1), 8000);
+  await opt2.reload();
+  const row2 = await waitFor(async () => /highlight/.test(await opt2.evaluate(() => document.getElementById('queueList')?.textContent || '')), 8000);
+  await opt2.click('#queueList li button'); // the Drop ✕ of the paused item
+  const droppedOk = await waitFor(() => sw.evaluate(async () => (await chrome.storage.local.get('outbox')).outbox?.length === 0), 8000);
+  const droppedEmpty = await waitFor(async () => (await opt2.evaluate(() => document.getElementById('queueList')?.textContent || '')) === '', 8000);
+  check('queue: Drop ✕ discards the paused item, outbox empty, hooks unchanged',
+    paused2 && row2 && droppedOk && droppedEmpty && hooks.length === hooksD, `paused=${paused2} dropped=${droppedOk} hooks +${hooks.length - hooksD}`);
+  await opt2.close();
+
+  // ---- Prefetch: a settled mouse selection warms only the TL;DR section; q joins and extends it. ----
+  await page.goto('http://127.0.0.1:8765/page');
+  await page.waitForTimeout(500);
+  const callsF = llmCalls.length;
+  const box = await page.locator('#p').boundingBox();
+  await page.mouse.move(box.x + 5, box.y + box.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(box.x + box.width - 5, box.y + box.height / 2, { steps: 10 });
+  await page.mouse.up();
+  const preOk = await waitFor(() => llmCalls.length === callsF + 1, 8000);
+  const preCall = llmCalls.at(-1);
+  check('prefetch warms exactly one TL;DR section while the selection settles',
+    preOk && /ТОЛЬКО раздел «TL;DR»/.test(preCall?.messages?.[0]?.content || ''),
+    (preCall?.messages?.[0]?.content || '').slice(0, 120).replace(/\n/g, ' | '));
+  await page.keyboard.press('q');
+  const joinOk = await waitFor(() => llmCalls.length === callsF + 4, 15000);
+  const joinDone = await waitFor(() => shadow(`r && /s$|из кэша/.test(r.querySelector('.card .status')?.textContent || '')`), 10000);
+  check('q joins the prefetched job: card done, exactly +3 more calls', joinOk && joinDone, `calls +${llmCalls.length - callsF}`);
 } finally {
   console.log(results.join('\n'));
   console.log(`hooks=${hooks.length} llmCalls=${llmCalls.length}`);

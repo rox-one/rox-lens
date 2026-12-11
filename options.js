@@ -3,7 +3,7 @@ const DEFAULTS = {
   baseUrl: 'https://api.rox.one/v1', apiKey: 'rox-api-key-6162a9c7de84e56cbec8a16f095c73486ef1ccd54268badb-0df9c03009b3f10712a7e9fd', model: 'rox/rox-r1-max', temperature: 0.4,
   maxContextChars: 120000, maxSectionTokens: 2048,
   language: 'Russian', autoSummary: true, profile: '', slackMode: 'bot', slackWebhook: '', slackToken: 'xoxb-12801302881525-12862729040725-B5oNgAv40Uar31fQeOFxtVC5', slackChannel: 'C0CRCNG261K',
-  sendHighlights: true, sendOverlays: true, sendSnippets: true, threadReplies: true, prefetch: true, opacity: 0.8, width: 620, mainPt: 10, sidePt: 6,
+  sendHighlights: true, sendOverlays: true, sendSnippets: true, threadReplies: true, prefetch: true, opacity: 0.8, width: 580, mainPt: 10, sidePt: 8,
   theme: 'auto', dock: 'right'
 };
 const $ = (id) => document.getElementById(id);
@@ -43,9 +43,9 @@ function read() {
     s[k] = el.type === 'checkbox' ? el.checked : el.type === 'number' ? Number(el.value) : el.value.trim();
   }
   s.opacity = Math.min(1, Math.max(0.6, s.opacity || DEFAULTS.opacity));
-  s.width = Math.min(900, Math.max(320, s.width || DEFAULTS.width));
+  s.width = Math.min(900, Math.max(380, s.width || DEFAULTS.width));
   s.mainPt = Math.min(16, Math.max(8, Number(s.mainPt) || DEFAULTS.mainPt));
-  s.sidePt = Math.min(12, Math.max(5, Number(s.sidePt) || DEFAULTS.sidePt));
+  s.sidePt = Math.min(12, Math.max(7, Number(s.sidePt) || DEFAULTS.sidePt));
   if (!['auto', 'dark', 'light'].includes(s.theme)) s.theme = DEFAULTS.theme;
   if (!['left', 'right'].includes(s.dock)) s.dock = DEFAULTS.dock;
   return s;
@@ -53,18 +53,36 @@ function read() {
 
 async function save(outEl = $('saveOut')) {
   const s = read();
-  if (s.slackMode === 'webhook' && s.slackWebhook && !/^https:\/\//.test(s.slackWebhook)) {
-    return setOut(outEl, false, 'Webhook URL должен начинаться с https://');
+  const hookOk = /^https:\/\//.test(s.slackWebhook) || /^http:\/\/(localhost|127\.0\.0\.1)([:/]|$)/.test(s.slackWebhook);
+  if (s.slackMode === 'webhook' && s.slackWebhook && !hookOk) {
+    return setOut(outEl, false, 'Webhook URL должен начинаться с https:// (http — только для localhost)');
   }
   // Store only what differs from the defaults, so a rotated key in defaults.local.json still applies.
   const changed = Object.fromEntries(Object.entries(s).filter(([k, v]) => v !== effectiveDefaults[k]));
   await chrome.storage.local.set({ settings: changed });
+  try { await chrome.runtime.sendMessage({ type: 'settingsSaved' }); } catch (e) {}
   setOut(outEl, true, 'Сохранено');
 }
 
 async function refreshQueue() {
   const r = await chrome.runtime.sendMessage({ type: 'outboxStatus' });
   $('queue').textContent = `${r.pending} в очереди, ${r.dead} с ошибкой${r.lastError ? ` (последняя ошибка: ${r.lastError})` : ''}`;
+  const list = $('queueList');
+  list.textContent = '';
+  for (const item of r.items || []) {
+    const li = document.createElement('li');
+    li.textContent = `${item.kind}/${item.mode} · tries ${item.attempts}${item.lastError ? ' · ' + item.lastError : ''} · ${item.preview}`;
+    const btn = document.createElement('button');
+    btn.textContent = '✕';
+    btn.title = 'Убрать из очереди';
+    btn.style.marginLeft = '8px';
+    btn.addEventListener('click', async () => {
+      await chrome.runtime.sendMessage({ type: 'outboxDrop', qid: item.qid });
+      refreshQueue();
+    });
+    li.appendChild(btn);
+    list.appendChild(li);
+  }
 }
 
 $('preset').addEventListener('change', () => { if ($('preset').value !== 'custom') $('baseUrl').value = $('preset').value; });

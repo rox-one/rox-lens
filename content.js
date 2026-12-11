@@ -15,7 +15,7 @@
     ask: { label: 'Ответ' } // follow-up input only, no key
   };
   const KEY_TO_MODE = Object.fromEntries(Object.entries(MODES).filter(([, v]) => v.key).map(([m, v]) => [v.key, m]));
-  const WIDTH_MIN = 320;
+  const WIDTH_MIN = 380;
   const WIDTH_MAX = 900;
   const ASK_PAGE_MAX = 6000;
   const SLACK_HINT = 'Сохранено локально. Slack не настроен: нажмите , над панелью';
@@ -61,6 +61,11 @@
     s = esc(s);
     const stash = [];
     const hold = (html) => `\u0000${stash.push(html) - 1}\u0000`;
+    // Inline emphasis inside stashed spans: highlight/term/abbr/entity labels may carry ==key==, **bold**, ++underline++ or *italic*.
+    const mini = (t) => t.replace(/==([^=]+)==/g, '<mark class="key">$1</mark>')
+      .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
+      .replace(/\+\+([^+]+)\+\+/g, '<u>$1</u>')
+      .replace(/(^|[^*\w])\*([^*\s][^*]*?)\*(?!\w)/g, '$1<em>$2</em>');
     const addGloss = (kind, name, def) => {
       if (!glossary || !def) return;
       // A term and an entity with the same name are the same glossary entry.
@@ -69,22 +74,22 @@
     };
     // Stash constructs that carry their own formatting so **bold**/*italic* cannot leak into attributes.
     s = s.replace(/`([^`]+)`/g, (_, code) => hold(`<code>${code}</code>`));
-    s = s.replace(/\[\[hl:(green|blue|red|violet)\|([^\]]+)\]\]/g, (_, color, text) => hold(`<span class="hl hl-${color}">${text}</span>`));
+    s = s.replace(/\[\[hl:(green|blue|red|violet)\|([^\]]+)\]\]/g, (_, color, text) => hold(`<span class="hl hl-${color}">${mini(text)}</span>`));
     s = s.replace(/\[\[term:([^|\]]+)\|([^\]]+)\]\]/g, (_, term, def) => {
       addGloss('term', term, def);
-      return hold(`<span class="term" tabindex="0" data-tip="${def}">${term}</span>`);
+      return hold(`<span class="term" tabindex="0" data-tip="${def}">${mini(term)}</span>`);
     });
-    s = s.replace(/\[\[term:([^\]]+)\]\]/g, (_, term) => hold(`<span class="term">${term}</span>`));
+    s = s.replace(/\[\[term:([^\]]+)\]\]/g, (_, term) => hold(`<span class="term">${mini(term)}</span>`));
     s = s.replace(/\[\[abbr:([^|\]]+)\|([^\]]+)\]\]/g, (_, abbr, def) => {
       addGloss('abbr', abbr, def);
-      return hold(`<abbr class="abbr" tabindex="0" data-tip="${def}">${abbr}</abbr>`);
+      return hold(`<abbr class="abbr" tabindex="0" data-tip="${def}">${mini(abbr)}</abbr>`);
     });
-    s = s.replace(/\[\[abbr:([^\]]+)\]\]/g, (_, abbr) => hold(`<abbr class="abbr">${abbr}</abbr>`));
+    s = s.replace(/\[\[abbr:([^\]]+)\]\]/g, (_, abbr) => hold(`<abbr class="abbr">${mini(abbr)}</abbr>`));
     s = s.replace(/\[\[entity:([^|\]]+)\|([^\]]+)\]\]/g, (_, name, ctx) => {
       addGloss('entity', name, ctx);
-      return hold(`<span class="ent" tabindex="0" data-tip="${ctx}">${name}</span>`);
+      return hold(`<span class="ent" tabindex="0" data-tip="${ctx}">${mini(name)}</span>`);
     });
-    s = s.replace(/\[\[entity:([^\]]+)\]\]/g, (_, name) => hold(`<span class="ent">${name}</span>`));
+    s = s.replace(/\[\[entity:([^\]]+)\]\]/g, (_, name) => hold(`<span class="ent">${mini(name)}</span>`));
     s = s.replace(/==([^=]+)==/g, '<mark class="key">$1</mark>');
     s = s.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
     s = s.replace(/\+\+([^+]+)\+\+/g, '<u>$1</u>');
@@ -144,17 +149,18 @@
   let dragging = false;
   let slackHintShown = false;
   const cards = [];
+  let activeCard = null; // newest card answers follow-ups; mousedown/focusin retarget it
   // Mirrors the `ui` reply from background; content scripts cannot read storage directly.
-  const ui = { opacity: 0.8, width: 620, theme: 'auto', dock: 'right', slackMode: 'off', sendHighlights: true, sendSnippets: true, mainPt: 10, sidePt: 6 };
+  const ui = { opacity: 0.8, width: 580, theme: 'auto', dock: 'right', slackMode: 'off', sendHighlights: true, sendSnippets: true, mainPt: 10, sidePt: 8 };
 
   // Theme tokens. Chrome is monochrome like the logo; yellow (--hl*) is reserved for highlights:
   // page highlights, ==key== marks and the quote bar. --ink is the RGB for translucent lines and fills.
   const DARK = `--glass:18,18,20;--ink:255,255,255;--fg:#f1f1f3;--muted:#b4b5bc;--strong:#fff;--acc:#fff;--acc-fg:#fff;
-    --acc-soft:rgba(255,255,255,.12);--quote-bg:rgba(255,224,102,.08);--quote-fg:#f1f1f3;--quote-line:#ffe066;--link:#fff;
+    --acc-soft:rgba(255,255,255,.12);--quote-bg:rgba(255,224,102,.08);--quote-fg:#f1f1f3;--quote-line:#ffe066;--link:#8ab4ff;
     --mark-bg:rgba(255,224,102,.22);--mark-line:rgba(255,224,102,.6);--err:#ff9a9a;--focus:#fff;--shadow:rgba(0,0,0,.4);
     --toast-bg:#f1f1f3;--toast-fg:#121214`;
   const LIGHT = `--glass:250,250,250;--ink:0,0,0;--fg:#1d1d22;--muted:#4a4b53;--strong:#000;--acc:#111;--acc-fg:#111;
-    --acc-soft:rgba(0,0,0,.08);--quote-bg:rgba(255,200,0,.14);--quote-fg:#1d1d22;--quote-line:#e0a800;--link:#000;
+    --acc-soft:rgba(0,0,0,.08);--quote-bg:rgba(255,200,0,.14);--quote-fg:#1d1d22;--quote-line:#e0a800;--link:#0b57d0;
     --mark-bg:rgba(255,205,0,.3);--mark-line:#e0a800;--err:#b3261e;--focus:#000;--shadow:rgba(0,0,0,.14);
     --toast-bg:#141416;--toast-fg:#fff`;
   const SANS = `'Rox Inter',Inter,-apple-system,system-ui,sans-serif`;
@@ -166,7 +172,7 @@
   .lens.t-light{${LIGHT}}
   @media (prefers-color-scheme:light){.lens.t-auto{${LIGHT}}}
   :focus-visible{outline:2px solid var(--focus);outline-offset:2px}
-  .panel{--main-pt:10pt;--side-pt:6pt;position:fixed;top:12px;right:12px;bottom:12px;width:var(--w,440px);max-width:calc(100vw - 24px);box-sizing:border-box;
+  .panel{--main-pt:10pt;--side-pt:8pt;position:fixed;top:12px;right:12px;bottom:12px;width:var(--w,580px);max-width:calc(100vw - 24px);box-sizing:border-box;
     background:rgba(var(--glass),var(--a,.8));backdrop-filter:blur(16px) saturate(150%);-webkit-backdrop-filter:blur(16px) saturate(150%);
     color:var(--fg);border:1px solid rgba(var(--ink),.12);border-radius:16px;box-shadow:0 12px 40px var(--shadow);
     font:300 14px/1.6 ${SANS};-webkit-font-smoothing:antialiased;display:flex;flex-direction:column;
@@ -174,9 +180,11 @@
   .left .panel{right:auto;left:12px;transform:translateX(-16px)}
   .panel.on{opacity:1;transform:none;pointer-events:auto}
   .resizing .panel{transition:none;user-select:none}
-  .grip{position:absolute;top:16px;bottom:16px;left:-3px;width:6px;border-radius:3px;cursor:ew-resize;z-index:1;transition:background .12s ease}
-  .left .grip{left:auto;right:-3px}
+  .grip{position:absolute;top:16px;bottom:16px;left:-5px;width:10px;border-radius:3px;cursor:ew-resize;z-index:1;transition:background .12s ease}
+  .left .grip{left:auto;right:-5px}
   .grip:hover,.grip:focus-visible,.grip.drag{background:rgba(var(--ink),.4)}
+  .grip::after{content:"";position:absolute;inset:16px 4px;border-radius:1px;background:rgba(var(--ink),.25)}
+  .grip:hover::after,.grip:focus-visible::after,.grip.drag::after{background:rgba(var(--ink),.55)}
   .grip:focus-visible{outline-offset:1px}
   .shield{position:fixed;inset:0;z-index:2147483647;cursor:ew-resize;display:none}
   .shield.on{display:block}
@@ -192,7 +200,7 @@
   .hbtn:hover{background:rgba(var(--ink),.08);color:var(--strong)}
   .hbtn:focus-visible{outline:2px solid var(--focus);outline-offset:0;color:var(--strong)}
   .hbtn svg{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:1.5;stroke-linecap:round;stroke-linejoin:round}
-  .list{flex:1;overflow:auto;padding:4px 12px 12px;scroll-behavior:smooth;overscroll-behavior:contain}
+  .list{flex:1;overflow:auto;padding:6px 14px 14px;scroll-behavior:smooth;overscroll-behavior:contain}
   .empty{padding:24px 8px;color:var(--muted);font-size:13px}
   .empty .lead{margin:0 0 16px;color:var(--strong);font-weight:500;font-size:14px}
   .keys{display:grid;grid-template-columns:auto 1fr;gap:8px 12px;align-items:center;margin:0}
@@ -214,19 +222,18 @@
   .ask input:focus{border-color:rgba(var(--ink),.5);outline:none}
   .ask input:focus-visible{outline:2px solid var(--focus);outline-offset:2px}
   footer{padding:8px 12px;border-top:1px solid rgba(var(--ink),.08);color:var(--muted);font-size:12px;display:flex;flex-wrap:wrap;gap:4px 12px}
-  kbd{font:11px ${MONO};background:rgba(var(--ink),.1);border:1px solid rgba(var(--ink),.16);border-radius:4px;padding:0 4px;color:var(--strong)}
+  kbd{font:12px ${MONO};background:rgba(var(--ink),.1);border:1px solid rgba(var(--ink),.16);border-radius:4px;padding:0 4px;color:var(--strong)}
   .card{position:relative;background:rgba(var(--ink),.05);border:1px solid rgba(var(--ink),.08);border-radius:12px;padding:12px 16px;margin:8px 0;animation:in .18s ease}
   @keyframes in{from{opacity:0;transform:translateY(-4px)}to{opacity:1;transform:none}}
-  .meta{display:flex;justify-content:space-between;align-items:center;min-height:24px;padding-right:140px;font-size:12px;color:var(--muted);text-transform:uppercase;letter-spacing:.04em}
-  .meta b{color:var(--strong);font-weight:500}
+  .meta{display:flex;justify-content:space-between;align-items:center;min-height:24px;padding-right:8px;margin-bottom:2px;font-size:12px;color:var(--muted);text-transform:uppercase;letter-spacing:.04em}
+  .meta b{color:var(--strong);font-weight:500;background:var(--acc-soft);padding:2px 8px;border-radius:999px}
   .status{font-variant-numeric:tabular-nums;text-transform:none}
-  .tools{position:absolute;top:8px;right:8px;display:flex;gap:4px;padding:2px;border-radius:8px;
+  .tools{position:static;margin:6px 0 0 auto;align-self:flex-end;display:flex;gap:4px;padding:2px;border-radius:8px;
     background:rgba(var(--glass),.96);border:1px solid rgba(var(--ink),.12);box-shadow:0 4px 12px var(--shadow);
-    opacity:.62;pointer-events:auto;transition:opacity .12s ease}
+    opacity:.85;pointer-events:auto;transition:opacity .12s ease}
   .card:hover .tools,.card:focus-within .tools{opacity:1}
-  .tools button{all:unset;display:inline-flex;align-items:center;gap:4px;min-height:24px;padding:4px 5px;box-sizing:border-box;border-radius:6px;
+  .tools button{all:unset;display:inline-flex;align-items:center;gap:4px;min-height:28px;padding:4px 5px;box-sizing:border-box;border-radius:6px;
     font:500 11px/16px ${SANS};color:var(--muted);cursor:pointer;white-space:nowrap}
-  .tools button span{display:none}
   .tools button[data-act=close]{padding:4px}
   .tools button:hover{background:rgba(var(--ink),.08);color:var(--strong)}
   .tools button:focus-visible{outline:2px solid var(--focus);outline-offset:0;color:var(--strong)}
@@ -238,7 +245,7 @@
   .src[role=button]{cursor:pointer;transition:background .12s ease}
   .src[role=button]:hover{background:var(--mark-bg)}
   .src.q{border-left-color:rgba(var(--ink),.3);background:rgba(var(--ink),.05);color:var(--fg)}
-  .body p{margin:4px 0}.body ul,.body ol{margin:4px 0;padding-left:20px}.body li{margin:4px 0}
+  .body p{margin:6px 0}.body ul,.body ol{margin:4px 0;padding-left:20px}.body li{margin:5px 0}
   .body code{font:12.5px ${MONO};background:rgba(var(--ink),.08);padding:0 4px;border-radius:4px}
   .body pre{background:rgba(var(--ink),.06);padding:8px;border-radius:8px;overflow:auto}
   .body blockquote{margin:8px 0;padding-left:8px;border-left:2px solid rgba(var(--ink),.3);color:var(--muted)}
@@ -247,6 +254,7 @@
   .body strong{color:var(--strong);font-weight:600}
   .body h4{margin:16px 0 4px;text-transform:uppercase;letter-spacing:.05em;font-size:12px;font-weight:500;color:var(--strong)}
   .body h4:first-child{margin-top:4px}
+  .body h4 ~ h4{margin-top:14px}
   .body.mindmap>ul{padding-left:4px;list-style:none}
   .body.mindmap ul ul{list-style:none;border-left:1px dashed rgba(var(--ink),.3);margin-left:8px;padding-left:16px}
   .body.mindmap li{position:relative}
@@ -273,6 +281,7 @@
   .pill.sel{transform:translateY(-2px);box-shadow:0 6px 20px var(--shadow)}
   .pill .logo{width:14px;height:14px;border-radius:50%;display:block;flex:none;margin-left:4px;box-shadow:0 0 0 1px rgba(var(--ink),.16)}
   .pill.hide{display:none}
+  .pill.ready::after{content:"";width:8px;height:8px;border-radius:50%;background:var(--quote-line);flex:none}
   .chip{position:fixed;z-index:2147483647;display:flex;gap:4px;padding:4px;border-radius:10px;
     background:rgba(var(--glass),.94);border:1px solid rgba(var(--ink),.14);box-shadow:0 6px 22px var(--shadow);
     font:500 12px ${SANS};color:var(--fg);opacity:0;transform:translateY(4px);transition:opacity .12s,transform .12s;pointer-events:none}
@@ -293,6 +302,8 @@
   .cols>.col{min-width:0;box-sizing:border-box;overflow-wrap:anywhere}
   .cols>.main{padding-right:12px;max-width:68ch}
   .cols.solo>.main{padding-right:0}
+  .cols>.main>h4:first-child{font-size:calc(var(--main-pt) + 2pt);text-transform:none;letter-spacing:0;font-weight:600;margin:2px 0 6px}
+  @container lenspanel (max-width:480px){.cols{grid-template-columns:1fr}.cols>.main{padding-right:0;max-width:65ch}.cols>.side{margin-top:10px}}
   .cols>.side{background:rgba(var(--ink),.045);border:1px solid rgba(var(--ink),.09);border-radius:10px;padding:8px 10px;
     font-size:var(--side-pt);font-weight:400;line-height:1.6;color:var(--fg);hyphens:auto;text-wrap:pretty}
   .side h4{font-size:var(--side-pt);margin:0 0 4px;letter-spacing:.06em}
@@ -315,7 +326,7 @@
   .gloss dl{margin:0}
   .gloss dt{font-weight:600;color:var(--strong);margin-top:3px}
   .gloss dd{margin:0;color:var(--muted)}
-  @container lenspanel (max-width:520px){.tools button span{display:none}.tools button{padding:4px}}
+  @container lenspanel (max-width:420px){.tools button span{display:none}.tools button{padding:4px}}
   .list{container:lenspanel/inline-size}
   .body mark.key{background:var(--mark-bg);color:inherit;padding:0 2px;border-radius:3px;box-shadow:inset 0 -2px 0 var(--mark-line)}
   .body .term[data-tip],.body .abbr[data-tip],.body .ent[data-tip]{border-bottom:1px dotted currentColor;cursor:help;text-decoration:none}
@@ -337,7 +348,8 @@
   @media (prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important;scroll-behavior:auto!important}}`;
 
   const EMPTY_KEYS = [['q', 'TL;DR, объяснение, примеры'], ['w', 'Внедрить в мои проекты'], ['d', 'Разбор вглубь'], ['b', 'По частям'],
-    ['m', 'Карта'], ['o', 'Обзор страницы (без выделения)'], ['s', 'Сохранить выделение'], ['/', 'Показать или скрыть панель']];
+    ['m', 'Карта'], ['o', 'Обзор страницы (без выделения)'], ['s', 'Сохранить выделение'], ['/', 'Показать или скрыть панель'],
+    ['[ ]', 'прикрепить панель влево/вправо'], [',', 'настройки']];
 
   // Static icon markup (no model or page text), 16-unit grid drawn with strokes.
   const ICONS = {
@@ -369,8 +381,8 @@
     panel.setAttribute('role', 'complementary');
     panel.setAttribute('aria-label', 'Rox Lens');
     setHTML(panel, `
-      <div class="grip" role="separator" aria-orientation="vertical" aria-label="Изменить ширину панели" tabindex="0"
-        aria-valuemin="${WIDTH_MIN}" aria-valuemax="${WIDTH_MAX}" aria-valuenow="440"></div>
+      <div class="grip" role="separator" aria-orientation="vertical" aria-label="Изменить ширину панели" title="Потяните, чтобы изменить ширину" tabindex="0"
+        aria-valuemin="${WIDTH_MIN}" aria-valuemax="${WIDTH_MAX}" aria-valuenow="580"></div>
       <header><img class="logo" src="${esc(LOGO_URL)}" alt="" width="20" height="20" draggable="false"><span class="brand">Rox Lens</span>
         <span class="host" title="${esc(location.hostname)}">${esc(location.hostname)}</span>
         <span class="hbtns"><button type="button" class="hbtn" data-act="settings" aria-label="Настройки" title="Настройки (,)">${ICONS.settings}</button><button type="button" class="hbtn" data-act="hide" aria-label="Скрыть панель" title="Скрыть панель (/)">${ICONS.hide}</button></span></header>
@@ -386,7 +398,7 @@
       </div></div>
       <div class="ask"><input type="text" placeholder="Спросить дальше… (Enter)" aria-label="Задать уточняющий вопрос" autocomplete="off" spellcheck="false"></div>
       <footer><span><kbd>/</kbd> скрыть</span><span><kbd>j</kbd><kbd>k</kbd> прокрутка</span><span><kbd>c</kbd> копировать</span>
-        <span><kbd>x</kbd> очистить</span><span><kbd>[</kbd><kbd>]</kbd> сторона</span><span><kbd>,</kbd> настройки</span></footer>`);
+        <span><kbd>x</kbd> очистить</span></footer>`);
     panel.addEventListener('mouseenter', () => { overPanel = true; });
     panel.addEventListener('mouseleave', () => { overPanel = false; });
     list = panel.querySelector('.list');
@@ -458,25 +470,31 @@
     tipEl.classList.add('on');
     placeTip(el);
   }
+  let tipTimer = 0;
+  const cancelTip = () => { clearTimeout(tipTimer); tipTimer = 0; hideTip(); };
   function wireTips() {
+    // Hover shows the tip after a short delay; keyboard focus stays instant. One fixed .tip layer.
     panel.addEventListener('mouseover', (e) => {
       const el = e.target instanceof Element ? e.target.closest('[data-tip]') : null;
-      if (el) showTip(el);
+      if (!el || (tipOwner === el && tipEl.classList.contains('on'))) return;
+      clearTimeout(tipTimer);
+      tipTimer = setTimeout(() => showTip(el), 250);
     });
     panel.addEventListener('mouseout', (e) => {
       const el = e.target instanceof Element ? e.target.closest('[data-tip]') : null;
       const to = e.relatedTarget;
-      if (el && !(to && to.nodeType && el.contains(to))) hideTip();
+      if (el && !(to && to.nodeType && el.contains(to))) cancelTip();
     });
     panel.addEventListener('focusin', (e) => {
+      clearTimeout(tipTimer);
       const el = e.target instanceof Element ? e.target.closest('[data-tip]') : null;
       if (el) showTip(el);
     });
     panel.addEventListener('focusout', (e) => {
       const el = e.target instanceof Element ? e.target.closest('[data-tip]') : null;
-      if (el) hideTip();
+      if (el) cancelTip();
     });
-    list.addEventListener('scroll', hideTip, { passive: true });
+    list.addEventListener('scroll', cancelTip, { passive: true });
   }
 
   async function applySettings() {
@@ -493,8 +511,8 @@
     if (!panel) return;
     panel.style.setProperty('--a', Math.max(0.6, ui.opacity ?? 0.8));
     panel.style.setProperty('--main-pt', `${Math.min(16, Math.max(8, Number(ui.mainPt) || 10))}pt`);
-    panel.style.setProperty('--side-pt', `${Math.min(12, Math.max(5, Number(ui.sidePt) || 6))}pt`);
-    if (!dragging) setWidth(ui.width ?? 440);
+    panel.style.setProperty('--side-pt', `${Math.min(12, Math.max(7, Number(ui.sidePt) || 8))}pt`);
+    if (!dragging) setWidth(ui.width ?? 580);
     const theme = ui.theme === 'dark' || ui.theme === 'light' ? ui.theme : 'auto';
     wrap.classList.remove('t-auto', 't-dark', 't-light');
     wrap.classList.add(`t-${theme}`);
@@ -504,7 +522,7 @@
   const persistUi = (patch) => { try { chrome.runtime.sendMessage({ type: 'setUi', ...patch }).catch(() => {}); } catch { /* extension reloaded */ } };
 
   function setWidth(w) {
-    ui.width = Math.round(Math.min(WIDTH_MAX, Math.max(WIDTH_MIN, Number(w) || 440)));
+    ui.width = Math.round(Math.min(WIDTH_MAX, Math.max(WIDTH_MIN, Number(w) || 580)));
     panel.style.setProperty('--w', `${ui.width}px`);
     grip.setAttribute('aria-valuenow', String(ui.width));
   }
@@ -586,9 +604,18 @@
     const hasSel = !!pageSelection();
     pill.classList.toggle('hide', visible);
     pill.classList.toggle('sel', hasSel);
+    // innerHTML rewrite only: never touch the `ready` class here; show(true) clears it.
+    pill.title = pill.classList.contains('ready') ? 'Готова сводка страницы — нажмите, чтобы открыть' : 'Rox Lens: нажмите /, чтобы открыть';
     setHTML(pill, hasSel
       ? `${pillLogo()}q TL;DR · w внедрить · d вглубь · b части · m карта · s сохранить`
       : `${pillLogo()}Rox Lens · / открыть`);
+  }
+  // Observable target of the follow-up input: which card the next answer builds on.
+  function refreshAskHint() {
+    if (!askInput) return;
+    const t = cards.includes(activeCard) ? activeCard : cards[0];
+    if (t) activeCard = t;
+    askInput.title = t ? `Отвечаю по карточке: ${MODES[t.mode]?.label || t.mode}` : '';
   }
 
   // The open/closed state is shared by all sites, so the overlay stays open when you navigate.
@@ -596,6 +623,7 @@
     ensureUI();
     visible = on;
     panel.classList.toggle('on', on);
+    if (on) pill.classList.remove('ready');
     updatePill();
     if (!on) hideTip();
     if (on) applySettings();
@@ -671,7 +699,8 @@
       ${sourceText ? `<div class="src${mode === 'ask' ? ' q' : ''}"${srcAttrs}>${esc(sourceText)}</div>` : ''}<div class="body cursor${mode === 'mindmap' ? ' mindmap' : ''}"></div><div class="bar"><i></i></div>`);
     const card = { el, mode, highlightId, range, text: '', port: null, body: el.querySelector('.body'), status: el.querySelector('.status'), bar: el.querySelector('.bar i') };
     for (const c of cards) if (!c.el.classList.contains('old')) setFold(c, true, false); // older cards fold to a preview; hover to expand
-    el.addEventListener('mousedown', (e) => { if (e.target.closest('.tools button')) e.preventDefault(); }); // keep the page selection
+    el.addEventListener('mousedown', (e) => { if (e.target.closest('.tools button')) e.preventDefault(); activeCard = card; refreshAskHint(); }); // keep the page selection
+    el.addEventListener('focusin', () => { activeCard = card; refreshAskHint(); });
     el.addEventListener('click', (e) => {
       const b = e.target.closest('.tools button');
       if (b) return cardAction(card, b.dataset.act);
@@ -683,6 +712,8 @@
     list.prepend(el);
     list.scrollTop = 0;
     cards.unshift(card);
+    activeCard = card;
+    refreshAskHint();
     setFold(card, false, false);
     return card;
   }
@@ -703,7 +734,13 @@
       } catch { toast(RELOAD_HINT); }
     } else if (act === 'again') {
       const r = card.req;
-      run(r.mode, r.selection, r.context, r.highlightId, { range: card.range, card: r.card, fresh: true });
+      if (!r) return;
+      // Finished with failures: retry only those sections; a streaming card or a clean one re-runs all.
+      const ok = Array.isArray(card.titles) && card.titles.length;
+      const failed = card.done && ok ? (card.failed || []).filter((i) => i >= 0 && i < card.titles.length) : [];
+      card.port?.disconnect();
+      card.port = null;
+      run(r.mode, r.selection, r.context, r.highlightId, { range: card.range, card: r.card, fresh: true, reuse: card, ...(failed.length ? { subset: failed } : {}) });
     } else if (act === 'fold') {
       setFold(card, !card.el.classList.contains('old'), true);
     } else if (act === 'close') {
@@ -718,7 +755,9 @@
     card.port = null;
     const i = cards.indexOf(card);
     if (i >= 0) cards.splice(i, 1);
-    if (tipOwner && card.el.contains(tipOwner)) hideTip();
+    if (activeCard === card) activeCard = null;
+    refreshAskHint();
+    cancelTip();
     card.el.remove();
     if (!cards.length) { empty.style.display = ''; if (hadFocus) askInput.focus(); return; }
     if (i === 0 && cards[0].el.classList.contains('old')) setFold(cards[0], false, false);
@@ -773,9 +812,40 @@
 
   // opts: range (page text the card came from), card (previous card text for ask), fresh (bypass cache).
   function run(mode, selection, context, highlightId, opts = {}) {
-    show(true);
-    const card = makeCard(mode, (mode === 'overview' || mode === 'page') && !highlightId ? document.title : selection, highlightId, opts.range || null);
-    card.req = { mode, selection, context, highlightId, card: opts.card };
+    // Auto summaries never pop the panel open: open only when already visible.
+    const reuse = opts.reuse || null;
+    if (reuse) show(true);
+    else if (opts.auto) { ensureUI(); if (visible) show(true); }
+    else show(true);
+    const prevSec = reuse ? { titles: reuse.titles, parts: reuse.parts, finished: reuse.finished } : null;
+    const subsetIdx = Array.isArray(opts.subset) && opts.subset.length
+      ? [...new Set(opts.subset.filter((i) => Number.isInteger(i) && i >= 0))]
+      : null;
+    let card;
+    if (reuse) {
+      // Again reuses the same .card element: reset it in place, then stream into it.
+      card = reuse;
+      card.el.querySelectorAll('.err').forEach((n) => n.remove());
+      card.status.textContent = 'думаю…';
+      card.body.classList.add('cursor');
+      let bar = card.el.querySelector('.bar');
+      if (!bar) {
+        bar = document.createElement('div');
+        bar.className = 'bar';
+        setHTML(bar, '<i></i>');
+        card.el.appendChild(bar);
+      }
+      card.bar = bar.querySelector('i');
+      setFold(card, false, false);
+      card.done = false;
+      card.failed = null;
+      card.req = { mode, selection, context, highlightId, card: opts.card };
+      activeCard = card;
+      refreshAskHint();
+    } else {
+      card = makeCard(mode, (mode === 'overview' || mode === 'page') && !highlightId ? document.title : selection, highlightId, opts.range || null);
+      card.req = { mode, selection, context, highlightId, card: opts.card };
+    }
     let frame = 0;
     let titles = [];
     let parts = [];
@@ -797,6 +867,15 @@
       const seenNotes = new Set();
       const take = (src, group) => {
         const s = splitNotes(src);
+        // Page summaries have no notes column: keep >> lines as regular list items so nothing is lost.
+        if (mode === 'page') {
+          const extras = [];
+          for (const n of s.notes) {
+            const key = n.replace(/\s+/g, ' ').trim();
+            if (key && !seenNotes.has(key)) { seenNotes.add(key); extras.push(`- ${n.trim()}`); }
+          }
+          return extras.length ? `${s.main}\n${extras.join('\n')}` : s.main;
+        }
         for (const n of s.notes) {
           const key = n.replace(/\s+/g, ' ').trim();
           if (key && !seenNotes.has(key)) { seenNotes.add(key); notes.push({ text: n, group: group || '' }); }
@@ -842,8 +921,11 @@
     port.onMessage.addListener((m) => {
       if (m.type === 'start') {
         titles = m.titles;
-        parts = titles.map(() => '');
-        finished = titles.map(() => false);
+        // Partial retry: keep the good sections, stream only the failed subset fresh.
+        const sub = subsetIdx?.length ? subsetIdx.filter((i) => i < titles.length) : null;
+        parts = titles.map((_, i) => (sub && !sub.includes(i) ? (prevSec?.parts?.[i] || '') : ''));
+        finished = titles.map((_, i) => !!(sub && !sub.includes(i)));
+        card.titles = titles; card.parts = parts; card.finished = finished;
         card.status.textContent = titles.length > 1 ? `0/${titles.length}…` : 'думаю…';
         paint();
       } else if (m.type === 'delta' || m.type === 'section') {
@@ -854,13 +936,31 @@
         card.status.textContent = titles.length > 1 ? `пишу ${n}/${titles.length}…` : 'пишу…';
         if (!frame) frame = requestAnimationFrame(paint);
       } else if (m.type === 'done') {
+        // A new done clears the previous error line; it returns only if sections fail again.
+        card.el.querySelectorAll('.err').forEach((n) => n.remove());
         // Keep per-section structure (needed for the two-column page summary).
-        if (m.sections && m.titles) { titles = m.titles; parts = m.sections; finished = titles.map(() => true); } else titles = [];
-        card.text = m.text;
+        if (m.sections && m.titles) {
+          titles = m.titles;
+          if (subsetIdx?.length) {
+            // Background returns FULL-length sections ('' for unstarted): merge the retried
+            // slots over the kept ones so copy/Slack/ask-context see the whole card.
+            const prevParts = prevSec?.parts || [];
+            parts = titles.map((_, i) => (subsetIdx.includes(i) ? (m.sections[i] || prevParts[i] || '') : (prevParts[i] || '')));
+            finished = titles.map((_, i) => (subsetIdx.includes(i) ? !m.errors?.[i] : !!prevSec?.finished?.[i]));
+            card.text = compose();
+          } else {
+            parts = m.sections;
+            finished = titles.map(() => true);
+            card.text = m.text;
+          }
+        } else titles = [];
         complete = true;
         if (frame) cancelAnimationFrame(frame);
         paint();
         const failed = (m.errors || []).map((e, i) => (e ? i : -1)).filter((i) => i >= 0);
+        card.failed = failed;
+        for (const i of failed) if (finished[i] !== undefined) finished[i] = false; // failed sections stay retryable via subset
+        card.titles = titles; card.parts = parts; card.finished = finished;
         if (failed.length) {
           const names = failed.map((i) => titles[i] || `раздел ${i + 1}`).join(', ');
           card.body.insertAdjacentHTML('beforeend', `<p class="err">Не удалось: ${esc(names)}. Нажмите «Заново».</p>`);
@@ -871,22 +971,24 @@
         card.done = true;
         port.disconnect();
         if (!opts.auto) slackFeedback('card');
+        else if (!visible) { pill.classList.add('ready'); updatePill(); }
       } else if (m.type === 'error') {
         card.body.classList.remove('cursor');
         card.status.textContent = 'ошибка';
         setHTML(card.body, `<p class="err">${esc(m.message)}</p>`);
+        if (opts.auto && !visible) { pill.classList.add('ready'); pill.title = 'Не удалось подготовить сводку'; }
         port.disconnect();
       }
     });
-    port.onDisconnect.addListener(() => { card.port = null; });
-    port.postMessage({ type: 'run', mode, selection, context, card: opts.card, page: pageInfo(), highlightId, fresh: !!opts.fresh, noSlack: !!opts.auto });
+    port.onDisconnect.addListener(() => { if (card.port === port) card.port = null; });
+    port.postMessage({ type: 'run', mode, selection, context, card: opts.card, page: pageInfo(), highlightId, fresh: !!opts.fresh, ...(subsetIdx?.length ? { subset: subsetIdx } : {}), noSlack: !!opts.auto });
   }
 
   // Follow-up question: answered from the newest card plus the start of the page.
   function askFollowUp(raw) {
     const q = raw.trim();
     if (!q) return;
-    const prev = cards[0];
+    const prev = cards.includes(activeCard) ? activeCard : cards[0];
     askInput.value = '';
     run('ask', q.slice(0, 2000), pageText().slice(0, ASK_PAGE_MAX), prev?.highlightId || null, { card: cardText(prev) });
   }
@@ -953,6 +1055,7 @@
   async function saveHighlight(range, text, mode, raw = text) {
     const id = uid();
     pageHL?.add(range);
+    restored.add(id);
     try {
       // Await the reply: background enqueues the highlight before it answers, so the AI card
       // cannot reach Slack ahead of the highlight it replies to.
@@ -1058,6 +1161,8 @@
     for (const el of list.querySelectorAll('.card')) el.remove();
     snipHL?.clear();
     empty.style.display = '';
+    activeCard = null;
+    refreshAskHint();
   }
 
   // ============ KEYBOARD ============
