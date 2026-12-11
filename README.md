@@ -2,19 +2,19 @@
 
 A Chrome MV3 extension driven entirely from the keyboard. Select text and press a key: a transparent overlay streams an answer, and the highlight and the answer go to Slack.
 
-Successor to `id-2/pzdrk-ext` (Rox Discovery 6.5). That extension was summary-first: one large 322 KB content script, hover and click panels, Obsidian and Telegram. Rox Lens is selection-first and has no build step: four files, about 1700 lines.
+Successor to `id-2/pzdrk-ext` (Rox Discovery 6.5). That extension was summary-first: one large 322 KB content script, hover and click panels, Obsidian and Telegram. Rox Lens is selection-first and has no build step: four files, about 2000 lines.
 
 ## Install
 1. `chrome://extensions` → Developer mode → Load unpacked → this folder.
-2. Options: provider, model and API key (Groq, Cerebras, OpenAI, OpenRouter, Ollama, or any OpenAI-compatible URL), then **Test model**.
+2. Options: the Rox provider (`https://api.rox.one/v1`), model `rox/rox-r1-max` and the API key are prefilled. Switch to Groq, Cerebras, OpenAI, OpenRouter, Ollama or any OpenAI-compatible URL only if you prefer, then **Test model**.
 3. Fill in "About me and my projects" so `w` gives advice tied to your projects.
-4. Slack: a webhook is the simplest setup. A bot token (`chat:write`) plus a channel ID puts AI answers in a thread under their highlight. Then **Send test message**.
+4. Slack: a webhook is the simplest setup. Bot mode is prefilled by default: the bot token and channel are included, so AI answers go into a thread under their highlight. Then **Send test message**.
 
 ## Defaults and speed
-- `defaults.local.json` (in `.gitignore`) sets the default provider, key and model: Groq, `qwen/qwen3.8-27b`. Saved settings take priority; an empty key field falls back to this file.
-- The model has a 131 072-token context and up to 16 384 output tokens (Groq `/models`). Lens sends up to 120 000 characters of the page (about 30k tokens) and up to 2048 tokens per section. Both limits are in Options.
+- Built-in defaults need no setup: provider `https://api.rox.one/v1`, model `rox/rox-r1-max`, its API key, and Slack in bot mode with the token and channel prefilled. `defaults.local.json` (in `.gitignore`) is empty (`{}`). Saved settings take priority; if you change the base URL without adding your own key, the built-in key is not sent to the other provider.
+- Lens sends up to 120 000 characters of the page (about 30k tokens) and up to 2048 tokens per section. Both limits are in Options; adjust them to the window of the model you use.
 - Each card is split into sections: `q` has 4, `w` has 5, `d` has 3, `b` and `o` have 2, `m` has 1. Each section is a separate parallel request, streamed into its own part of the card. On HTTP 429 a request retries twice, following `Retry-After`.
-- Measured on live Groq: `q` shows its first text after 1.3 s and finishes in 2.8 s (2656 characters); `w` shows its first text after 0.5 s and finishes in 3.6 s (4646 characters).
+- Measured live on Rox: a `q` card finishes in about 4–7 s (2,200–2,800 characters) and the real `testLLM` probe answers in 0.7–1.6 s. The three live checks used the built-in provider, key and Slack defaults.
 
 ## Keys
 | Key | Action |
@@ -31,14 +31,23 @@ Successor to `id-2/pzdrk-ext` (Rox Discovery 6.5). That extension was summary-fi
 Keys are matched by physical position (`event.code`), so they also work with the Russian layout. Keys are ignored while you type in fields.
 
 ## Overlay
-- Card toolbar (hover or Tab into a card): **Copy** (Markdown), **Slack** (whole card as a thread reply to its highlight), **Again** (new answer, bypasses the cache and any prefetched job), **Fold**.
+- Every answer is a two-column document: main text in the left 70%, notes in the right 30%. Model lines starting with `>>` become notes, grouped by section under a **Заметки** heading, with a glossary of terms at the end; inline markup adds bold, italic, underline, code, colored highlights, and dotted-underline terms, abbreviations and entities with hover explanations.
+- Text sizes are adjustable in Настройки → Панель: main text and notes default to 10pt and 6pt (ranges 8–16pt and 5–12pt); the 70/30 split stays fixed. The panel gear opens the page directly at that section, which has its own Save button.
+- Card actions are an always-visible row of five icon buttons (Copy, Slack, Again, Fold, Close), so they work on touch; hover a button for its title. The status readout stays left of the toolbar.
+- When a card has no notes or glossary, the notes column collapses: mind maps use the full width immediately, other cards after the stream ends. The empty state explains the key mark, dotted definitions, margin notes and the four highlight colors.
 - Click the quote at the top of a card, or focus it and press Enter, to scroll the page back to that text; it flashes for 0.9 s.
 - The input above the footer asks a follow-up. Enter sends the question with the newest card and up to 6000 characters of the page; the answer arrives as an **Answer** card. Escape clears the input.
 - Drag the panel's inner edge to resize it (320 to 900 px); width and dock side are saved.
 - Header: logo, name, page domain, then **Settings** (same as `,`) and **Hide** (same as `/`).
 - Each card's toolbar has a close button (✕) that stops its stream and removes the card.
-- Theme: auto (follows the system), dark or light, in Options → Overlay.
+- Theme: auto (follows the system), dark or light, in Настройки → Панель. The settings page is in Russian, like the overlay.
 - With Slack off, the first save or finished card on a page shows a one-time hint; with Slack on, `s` confirms "Sent to Slack".
+
+### Inline markup
+- `**bold**`, `*italic*`, `++underline++`, `` `code` ``.
+- `==yellow key mark==` for the main idea; `[[hl:green|…]]` for data and evidence, `[[hl:blue|…]]` for definitions, `[[hl:red|…]]` for risks and limits, `[[hl:violet|…]]` for links and consequences.
+- `[[term:Term|definition]]`, `[[abbr:ABC|expansion]]`, `[[entity:Name|one-line context]]` — dotted underline, hover for the explanation.
+- A line starting with `>> ` is a margin note rendered in the right column (0–2 per section, at most about 25 words).
 
 ## How it works
 - `content.js`: overlay in a Shadow DOM, keyboard, safe Markdown rendering. Highlights use the CSS Custom Highlight API, which colors text without changing the page DOM, so React sites do not break. Highlights are stored per URL and found again after reload.
@@ -47,7 +56,7 @@ Keys are matched by physical position (`event.code`), so they also work with the
 - `options.html/js`: settings, tests, queue status, highlight export to JSON.
 
 ## Test
-`node tests/e2e.mjs` (needs `npm i playwright && npx playwright install chromium`). Runs the extension in Chromium against a fake model and a fake webhook: 31 checks (Again, follow-up, quote flash, resize, dock, theme, header, logo, font and card close included).
+`node tests/e2e.mjs` (needs `npm i playwright && npx playwright install chromium`). Runs the extension in Chromium against a fake model and a fake webhook: 46 checks (defaults, Russian settings and anchor, two-column layout and pt sizes, grouped notes, markup, always-visible toolbar, tooltip layer, type-size settings, Again, follow-up, quote flash, resize, dock, theme, header, logo, font, legend and card close included).
 
 ## Limitations
 - Chrome blocks extensions on `chrome://` pages and the Web Store.

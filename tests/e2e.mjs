@@ -5,7 +5,7 @@ const EXT = new URL('..', import.meta.url).pathname;
 const OUT = new URL('.', import.meta.url).pathname;
 const hooks = [];
 const llmCalls = [];
-const ANSWER = '<think>hidden</think>## TL;DR\nCaching keeps **hot data** close.\n## Examples\n- Redis in front of Postgres\n  - TTL 60s\n- CDN for images\n';
+const ANSWER = '<think>hidden</think>## TL;DR\nCaching keeps **hot data** close: ++a cache is a faster copy of slow data++.\n==Latency drops== and [[abbr:TTL|time to live]] bounds *freshness*. A [[term:cache entry|stored value plus its expiry]] lives in [[entity:Redis|in-memory store]] and [[term:Redis|in-memory store]] behind `GET /users`. Plain [[term:latency]] stays plain.\n>> Margin note: TTL is the number of seconds a value stays valid.\n[[hl:green|Measured: 40 ms instead of 400 ms]]\n## Examples\n- Redis in front of Postgres\n  - TTL 60s\n- CDN for images\n';
 
 const server = http.createServer((req, res) => {
   let body = '';
@@ -46,6 +46,34 @@ const ctx = await chromium.launchPersistentContext('', {
 try {
   let [sw] = ctx.serviceWorkers();
   if (!sw) sw = await ctx.waitForEvent('serviceworker');
+  const defaults = await sw.evaluate(() => getSettings());
+  const manifest = await sw.evaluate(() => chrome.runtime.getManifest());
+  check('defaults: Rox provider/model/key and Slack bot/channel prefilled',
+    defaults.baseUrl === 'https://api.rox.one/v1' && defaults.model === 'rox/rox-r1-max' &&
+    /^rox-api-key-\w{20,}/.test(defaults.apiKey) && defaults.slackMode === 'bot' &&
+    /^xoxb-\d+-\d+-/.test(defaults.slackToken) && defaults.slackChannel === 'C0CRCNG261K',
+    `base=${defaults.baseUrl} model=${defaults.model} key=${defaults.apiKey ? 'set' : 'empty'} slack=${defaults.slackMode}/${defaults.slackChannel}`);
+  check('manifest 0.2.0 allows api.rox.one', manifest.version === '0.2.0' && manifest.host_permissions.includes('https://api.rox.one/*'), manifest.version);
+
+  // The settings surface, not only getSettings(), must show the new defaults.
+  const extId = await sw.evaluate(() => chrome.runtime.id);
+  const opt = await ctx.newPage();
+  await opt.goto(`chrome-extension://${extId}/options.html`);
+  const prefill = await opt.evaluate(async () => {
+    for (let i = 0; i < 60 && !document.getElementById('baseUrl').value; i++) await new Promise((r) => setTimeout(r, 50));
+    const v = (id) => document.getElementById(id).value;
+    return { preset: v('preset'), baseUrl: v('baseUrl'), model: v('model'), key: v('apiKey'), slackMode: v('slackMode'), token: v('slackToken'), channel: v('slackChannel'),
+      lang: document.documentElement.lang, overlay: document.getElementById('overlay')?.textContent || '', saveOverlay: !!document.getElementById('saveOverlay') };
+  });
+  await opt.screenshot({ path: `${OUT}/options.png` });
+  await opt.close();
+  check('options page selects Rox/custom and prefills model, key and Slack bot/channel',
+    prefill.preset === 'https://api.rox.one/v1' && prefill.baseUrl === 'https://api.rox.one/v1' && prefill.model === 'rox/rox-r1-max' &&
+    /^rox-api-key-\w{20,}/.test(prefill.key) && prefill.slackMode === 'bot' && /^xoxb-\d+-\d+-/.test(prefill.token) && prefill.channel === 'C0CRCNG261K',
+    JSON.stringify({ preset: prefill.preset, baseUrl: prefill.baseUrl, model: prefill.model, key: !!prefill.key, slackMode: prefill.slackMode, channel: prefill.channel }));
+  check('options page is Russian and has an overlay-section save button',
+    prefill.lang === 'ru' && prefill.overlay.trim() === 'Панель' && prefill.saveOverlay,
+    JSON.stringify({ lang: prefill.lang, overlay: prefill.overlay, saveOverlay: prefill.saveOverlay }));
   await sw.evaluate(() => chrome.storage.local.set({ settings: {
     baseUrl: 'http://127.0.0.1:8765/v1', apiKey: 'test', model: 'm', slackMode: 'webhook', slackWebhook: 'http://127.0.0.1:8765/hook'
   } }));
@@ -87,6 +115,53 @@ try {
   check('markdown rendered with 4 section headings + nested list',
     uiHeads && (html.match(/<h4>TL;DR<\/h4>/g) || []).length === 1 && /<h4>Examples<\/h4>/.test(html) && /<ul><li>Redis[^]*<ul><li>TTL/.test(html), html.slice(0, 160));
   check('think tags stripped', !/hidden/.test(html));
+
+  // Two-column document, pt sizes and rich inline markup.
+  const layout = await shadow(`(() => {
+    const c = r.querySelector('.card .body .cols'), m = c.querySelector('.col.main'), s = c.querySelector('.col.side');
+    const cs = (el) => getComputedStyle(el);
+    const widths = cs(c).gridTemplateColumns.split(' ').map(parseFloat);
+    return {
+      ratio: widths[0] / (widths[0] + widths[1]),
+      mainFont: cs(m).fontSize, sideFont: cs(s).fontSize,
+      notes: s.querySelectorAll('.note').length, gloss: s.querySelectorAll('.gloss dt').length,
+      glossNames: [...s.querySelectorAll('.gloss dt')].map((d) => d.textContent),
+      strong: m.querySelectorAll('strong').length, em: m.querySelectorAll('em').length,
+      u: m.querySelectorAll('u').length, code: m.querySelectorAll('code').length,
+      green: m.querySelectorAll('.hl-green').length, key: m.querySelectorAll('mark.key').length,
+      term: m.querySelectorAll('.term[data-tip]').length, abbr: m.querySelectorAll('abbr[data-tip]').length,
+      ent: m.querySelectorAll('.ent[data-tip]').length, sideHeads: s.querySelectorAll('h4').length,
+      notesH: s.querySelector('.notes-h')?.textContent || '', noteTags: s.querySelectorAll('.note-tag').length,
+      toolbar: (() => { const t = r.querySelector('.card .tools'), cs = getComputedStyle(t);
+        return { opacity: cs.opacity, events: cs.pointerEvents, buttons: t.querySelectorAll('button').length,
+          labels: [...t.querySelectorAll('button span')].map((x) => getComputedStyle(x).display) }; })(),
+      statusTransform: getComputedStyle(r.querySelector('.card .status')).textTransform,
+      plainTerm: (() => { const t = r.querySelector('.card .term:not([data-tip])'); return t ? getComputedStyle(t).borderBottomStyle : null; })()
+    };
+  })()`);
+  check('70/30 two columns with 10pt main and 6pt notes',
+    Math.abs(layout.ratio - 0.7) < 0.02 && layout.mainFont === '13.3333px' && layout.sideFont === '8px' && layout.sideHeads === 0,
+    JSON.stringify(layout));
+  check('margin notes and glossary fill the right column',
+    layout.notes === 1 && /Margin note: TTL/.test(await shadow(`r.querySelector('.card .side .note')?.textContent || ''`)) && layout.gloss >= 2 &&
+    layout.notesH === 'Заметки' && layout.noteTags >= 1 && new Set(layout.glossNames).size === layout.glossNames.length, `notes=${layout.notes} gloss=${layout.gloss} names=${layout.glossNames.join('|')}`);
+  check('card toolbar is visible at rest with 5 icon buttons; status stays lowercase',
+    Math.abs(parseFloat(layout.toolbar.opacity) - 0.62) < 0.02 && layout.toolbar.events === 'auto' && layout.toolbar.buttons === 5 &&
+    layout.toolbar.labels.every((d) => d === 'none') && layout.statusTransform === 'none', JSON.stringify(layout.toolbar));
+  check('a definition-less term has no fake dotted affordance', layout.plainTerm === 'none', String(layout.plainTerm));
+  check('rich formatting: bold, italic, underline, code, colored highlight, key mark',
+    layout.strong > 0 && layout.em > 0 && layout.u > 0 && layout.code > 0 && layout.green > 0 && layout.key > 0, JSON.stringify(layout));
+  check('tooltip carriers: term, abbr and entity',
+    layout.term > 0 && layout.abbr > 0 && layout.ent > 0, `term=${layout.term} abbr=${layout.abbr} ent=${layout.ent}`);
+
+  // The fixed tooltip layer appears on hover and is not clipped by the card.
+  const tipAt = await shadow(`(() => { const b = r.querySelector('.card .term[data-tip]').getBoundingClientRect(); return { x: b.x + b.width / 2, y: b.y + b.height / 2 }; })()`);
+  await page.mouse.move(tipAt.x, tipAt.y);
+  const tipShown = await waitFor(() => shadow(`(() => { const t = r.querySelector('#lens-tip'); return t.classList.contains('on') && t.textContent.length > 0; })()`), 2000);
+  const tip = await shadow(`(() => { const t = r.querySelector('#lens-tip'); return { text: t.textContent, fixed: getComputedStyle(t).position }; })()`);
+  await page.mouse.move(8, 8);
+  const tipHidden = await waitFor(() => shadow(`!r.querySelector('#lens-tip').classList.contains('on')`), 2000);
+  check('hovering a term shows the fixed tooltip with its definition', tipShown && tipHidden && tip.fixed === 'fixed' && /stored value plus its expiry/.test(tip.text), JSON.stringify(tip));
   check('page highlight added', await page.evaluate(() => CSS.highlights.get('lens-hl')?.size === 1));
 
   // Branding: header name and domain, logo served from the extension, Inter registered on the document.
@@ -166,6 +241,27 @@ try {
   const newestDone = () => shadow(`/s$/.test(r.querySelector('.card .status').textContent)`);
   const storedSettings = () => sw.evaluate(async () => (await chrome.storage.local.get('settings')).settings || {});
 
+  // The gear must open the panel section, not the top of the long settings page.
+  let optTab = null;
+  try {
+    const opened = ctx.waitForEvent('page', { timeout: 5000 });
+    const gear = await center('.hbtn[data-act=settings]');
+    await page.mouse.click(gear.x, gear.y);
+    optTab = await opened;
+    await optTab.waitForLoadState('domcontentloaded');
+  } catch { optTab = null; }
+  const anchorOk = !!optTab && optTab.url().endsWith('options.html#overlay');
+  const anchorState = optTab ? await optTab.evaluate(() => ({
+    top: document.getElementById('overlay')?.getBoundingClientRect().top ?? -1,
+    lang: document.documentElement.lang,
+    save: !!document.getElementById('saveOverlay')
+  })) : { top: -1, lang: '', save: false };
+  if (optTab) await optTab.screenshot({ path: `${OUT}/options-overlay.png` });
+  check('gear opens options at #overlay with the panel save button',
+    anchorOk && anchorState.lang === 'ru' && anchorState.save && anchorState.top >= 0 && anchorState.top < 200,
+    optTab ? `${optTab.url()} top=${Math.round(anchorState.top)}` : 'no tab');
+  if (optTab) await optTab.close();
+
   // B: Again regenerates the newest card (Russian-layout TL;DR, already in the session cache) with fresh calls.
   const callsB = llmCalls.length;
   const cardsB = await shadow(`r.querySelectorAll('.card').length`);
@@ -238,6 +334,22 @@ try {
   const light = await waitFor(() => shadow(`r.querySelector('.lens').classList.contains('t-light') && getComputedStyle(r.querySelector('.panel')).color === 'rgb(29, 29, 34)'`), 3000);
   check('A: theme light applies light tokens', light);
 
+  // Type sizes come from settings; defaults stay 10pt/6pt.
+  const setSizes = async (mainPt, sidePt) => {
+    await sw.evaluate(async ({ mainPt: m, sidePt: s }) => {
+      const { settings } = await chrome.storage.local.get('settings');
+      await chrome.storage.local.set({ settings: { ...settings, mainPt: m, sidePt: s } });
+    }, { mainPt, sidePt });
+    await page.keyboard.press('/');
+    await page.keyboard.press('/');
+  };
+  await setSizes(11, 7);
+  const scaled = await waitFor(() => shadow(`Math.abs(parseFloat(getComputedStyle(r.querySelector('.card .body')).fontSize) - 14.6667) < 0.01 && Math.abs(parseFloat(getComputedStyle(r.querySelector('.card .side')).fontSize) - 9.33333) < 0.01`), 3000);
+  check('type size settings scale main and notes', scaled, await shadow(`getComputedStyle(r.querySelector('.card .body')).fontSize + '/' + getComputedStyle(r.querySelector('.card .side')).fontSize`));
+  await setSizes(10, 6);
+  const sizeBack = await waitFor(() => shadow(`Math.abs(parseFloat(getComputedStyle(r.querySelector('.card .body')).fontSize) - 13.3333) < 0.01 && Math.abs(parseFloat(getComputedStyle(r.querySelector('.card .side')).fontSize) - 8) < 0.01`), 3000);
+  check('type sizes return to 10pt/6pt', sizeBack);
+
   // Header hide button hides the panel like /; / brings it back.
   const hideBtn = await center('.hbtn[data-act=hide]');
   await page.mouse.click(hideBtn.x, hideBtn.y);
@@ -256,10 +368,14 @@ try {
   const hooksE = hooks.length;
   await page.goto('http://127.0.0.1:8765/article');
   const summaryDone = await waitFor(() => shadow(`(() => { const c = r && r.querySelector('.card'); return !!c && c.querySelector('.meta b')?.textContent === 'Сводка страницы' && /s$/.test(c.querySelector('.status').textContent); })()`), 10000);
-  const summary = await shadow(`(() => { const c = r.querySelector('.card'); const cols = c.querySelector('.body .cols'); return { open: r.querySelector('.panel').classList.contains('on'), label: c.querySelector('.meta b')?.textContent, cols: cols ? cols.querySelectorAll(':scope > .col').length : 0 }; })()`);
+  const summary = await shadow(`(() => { const c = r.querySelector('.card'); const cols = c.querySelector('.body .cols');
+    return { open: r.querySelector('.panel').classList.contains('on'), label: c.querySelector('.meta b')?.textContent,
+      cols: cols ? cols.querySelectorAll(':scope > .col').length : 0,
+      mainHead: cols?.querySelector('.col.main h4')?.textContent, sideHead: cols?.querySelector('.col.side h4')?.textContent,
+      notes: cols?.querySelectorAll('.col.side .note').length || 0 }; })()`);
   await page.waitForTimeout(1500); // give the Slack outbox time to post anything it would post
   check('E: >=1500-char article auto-opens a Сводка страницы card with 2 .col columns, 3 calls, no Slack message',
-    hiddenBefore && drainedE && summaryDone && summary.open && summary.cols === 2 && llmCalls.length === callsE + 3 && hooks.length === hooksE,
+    hiddenBefore && drainedE && summaryDone && summary.open && summary.cols === 2 && summary.mainHead === 'Главное' && summary.sideHead === 'Что это значит' && summary.notes > 0 && llmCalls.length === callsE + 3 && hooks.length === hooksE,
     `hidden=${hiddenBefore} done=${summaryDone} ${JSON.stringify(summary)} calls +${llmCalls.length - callsE} new hooks ${JSON.stringify(hooks.slice(hooksE).map((h) => h.text.slice(0, 30)))}`);
 
   // Card close: the toolbar ✕ removes the card; with no cards left the empty state returns.
@@ -272,6 +388,8 @@ try {
   const closed = await waitFor(() => shadow(`r.querySelectorAll('.card').length === ${cardsBefore - 1}`), 2000);
   const emptyBack = await shadow(`getComputedStyle(r.querySelector('.empty')).display !== 'none'`);
   check('card ✕ removes the card and the empty state returns', cardsBefore === 1 && closed && emptyBack, `before=${cardsBefore} closed=${closed} empty=${emptyBack}`);
+  const legend = await shadow(`(() => { const l = r.querySelector('.empty .legend'); return l ? l.textContent.replace(/\\s+/g, ' ') : ''; })()`);
+  check('empty state explains marks, notes and tooltips', /важное/.test(legend) && /термин или аббревиатура/.test(legend) && /заметка на полях/.test(legend), legend);
 } finally {
   console.log(results.join('\n'));
   console.log(`hooks=${hooks.length} llmCalls=${llmCalls.length}`);

@@ -56,27 +56,51 @@
 
   // ============ MARKDOWN (escape first, then a small safe subset) ============
   const esc = (s) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
-  function inline(s) {
+  // glossary: Map(kind:name -> {kind,name,def}) filled while rendering so the notes column can list terms.
+  function inline(s, glossary) {
     s = esc(s);
-    s = s.replace(/`([^`]+)`/g, '<code>$1</code>');
-    // [[term:Термин|определение]] -> underlined term, definition on hover/focus
-    s = s.replace(/\[\[term:([^|\]]+)\|([^\]]+)\]\]/g, '<span class="term" tabindex="0" data-tip="$2">$1</span>');
-    s = s.replace(/\[\[term:([^\]]+)\]\]/g, '<span class="term">$1</span>');
-    s = s.replace(/\[\[entity:([^\]]+)\]\]/g, '<span class="ent">$1</span>');
+    const stash = [];
+    const hold = (html) => `\u0000${stash.push(html) - 1}\u0000`;
+    const addGloss = (kind, name, def) => {
+      if (!glossary || !def) return;
+      // A term and an entity with the same name are the same glossary entry.
+      const key = name.trim().toLowerCase();
+      if (!glossary.has(key)) glossary.set(key, { kind, name, def });
+    };
+    // Stash constructs that carry their own formatting so **bold**/*italic* cannot leak into attributes.
+    s = s.replace(/`([^`]+)`/g, (_, code) => hold(`<code>${code}</code>`));
+    s = s.replace(/\[\[hl:(green|blue|red|violet)\|([^\]]+)\]\]/g, (_, color, text) => hold(`<span class="hl hl-${color}">${text}</span>`));
+    s = s.replace(/\[\[term:([^|\]]+)\|([^\]]+)\]\]/g, (_, term, def) => {
+      addGloss('term', term, def);
+      return hold(`<span class="term" tabindex="0" data-tip="${def}">${term}</span>`);
+    });
+    s = s.replace(/\[\[term:([^\]]+)\]\]/g, (_, term) => hold(`<span class="term">${term}</span>`));
+    s = s.replace(/\[\[abbr:([^|\]]+)\|([^\]]+)\]\]/g, (_, abbr, def) => {
+      addGloss('abbr', abbr, def);
+      return hold(`<abbr class="abbr" tabindex="0" data-tip="${def}">${abbr}</abbr>`);
+    });
+    s = s.replace(/\[\[abbr:([^\]]+)\]\]/g, (_, abbr) => hold(`<abbr class="abbr">${abbr}</abbr>`));
+    s = s.replace(/\[\[entity:([^|\]]+)\|([^\]]+)\]\]/g, (_, name, ctx) => {
+      addGloss('entity', name, ctx);
+      return hold(`<span class="ent" tabindex="0" data-tip="${ctx}">${name}</span>`);
+    });
+    s = s.replace(/\[\[entity:([^\]]+)\]\]/g, (_, name) => hold(`<span class="ent">${name}</span>`));
     s = s.replace(/==([^=]+)==/g, '<mark class="key">$1</mark>');
     s = s.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
+    s = s.replace(/\+\+([^+]+)\+\+/g, '<u>$1</u>');
     s = s.replace(/(^|[^*\w])\*([^*\s][^*]*?)\*(?!\w)/g, '$1<em>$2</em>');
-    s = s.replace(/\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/g, '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>');
-    return s;
+    // Links last so labels may already contain bold, terms or abbreviations.
+    s = s.replace(/\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/g, (_, label, url) => `<a href="${url}" target="_blank" rel="noopener noreferrer">${label}</a>`);
+    return s.replace(/\u0000(\d+)\u0000/g, (_, i) => stash[Number(i)]);
   }
-  function md(src) {
+  function md(src, glossary) {
     const lines = src.replace(/\r/g, '').split('\n');
     let html = '';
     let para = [];
     const stack = [];
     let inCode = false;
     let code = [];
-    const flushPara = () => { if (para.length) { html += `<p>${inline(para.join(' '))}</p>`; para = []; } };
+    const flushPara = () => { if (para.length) { html += `<p>${inline(para.join(' '), glossary)}</p>`; para = []; } };
     const closeLists = (to = -1) => { while (stack.length && stack[stack.length - 1].indent > to) html += `</li></${stack.pop().type}>`; };
     for (const raw of lines) {
       if (inCode) {
@@ -95,15 +119,15 @@
           const t2 = stack[stack.length - 1];
           if (t2 && t2.indent === indent) html += '</li><li>'; else { html += `<${type}><li>`; stack.push({ type, indent }); }
         }
-        html += inline(li[3]);
+        html += inline(li[3], glossary);
         continue;
       }
       const h = raw.match(/^(#{1,6})\s+(.*)$/);
-      if (h) { flushPara(); closeLists(); html += `<h4>${inline(h[2])}</h4>`; continue; }
+      if (h) { flushPara(); closeLists(); html += `<h4>${inline(h[2], glossary)}</h4>`; continue; }
       const q = raw.match(/^>\s?(.*)$/);
-      if (q) { flushPara(); closeLists(); html += `<blockquote>${inline(q[1])}</blockquote>`; continue; }
+      if (q) { flushPara(); closeLists(); html += `<blockquote>${inline(q[1], glossary)}</blockquote>`; continue; }
       if (!raw.trim()) { flushPara(); continue; }
-      if (stack.length && /^\s/.test(raw)) { html += ' ' + inline(raw.trim()); continue; }
+      if (stack.length && /^\s/.test(raw)) { html += ' ' + inline(raw.trim(), glossary); continue; }
       closeLists();
       para.push(raw.trim());
     }
@@ -114,14 +138,14 @@
   }
 
   // ============ OVERLAY UI ============
-  let host, root, wrap, panel, list, empty, pill, chip, grip, shield, askInput;
+  let host, root, wrap, panel, list, empty, pill, chip, grip, shield, askInput, tipEl, tipOwner;
   let overPanel = false;
   let visible = false;
   let dragging = false;
   let slackHintShown = false;
   const cards = [];
   // Mirrors the `ui` reply from background; content scripts cannot read storage directly.
-  const ui = { opacity: 0.8, width: 620, theme: 'auto', dock: 'right', slackMode: 'off', sendHighlights: true, sendSnippets: true };
+  const ui = { opacity: 0.8, width: 620, theme: 'auto', dock: 'right', slackMode: 'off', sendHighlights: true, sendSnippets: true, mainPt: 10, sidePt: 6 };
 
   // Theme tokens. Chrome is monochrome like the logo; yellow (--hl*) is reserved for highlights:
   // page highlights, ==key== marks and the quote bar. --ink is the RGB for translucent lines and fills.
@@ -142,7 +166,7 @@
   .lens.t-light{${LIGHT}}
   @media (prefers-color-scheme:light){.lens.t-auto{${LIGHT}}}
   :focus-visible{outline:2px solid var(--focus);outline-offset:2px}
-  .panel{position:fixed;top:12px;right:12px;bottom:12px;width:var(--w,440px);max-width:calc(100vw - 24px);box-sizing:border-box;
+  .panel{--main-pt:10pt;--side-pt:6pt;position:fixed;top:12px;right:12px;bottom:12px;width:var(--w,440px);max-width:calc(100vw - 24px);box-sizing:border-box;
     background:rgba(var(--glass),var(--a,.8));backdrop-filter:blur(16px) saturate(150%);-webkit-backdrop-filter:blur(16px) saturate(150%);
     color:var(--fg);border:1px solid rgba(var(--ink),.12);border-radius:16px;box-shadow:0 12px 40px var(--shadow);
     font:300 14px/1.6 ${SANS};-webkit-font-smoothing:antialiased;display:flex;flex-direction:column;
@@ -174,6 +198,15 @@
   .keys{display:grid;grid-template-columns:auto 1fr;gap:8px 12px;align-items:center;margin:0}
   .keys dt,.keys dd{margin:0}
   .keys kbd{display:inline-block;min-width:16px;text-align:center;padding:2px 4px}
+  .legend{display:grid;grid-template-columns:auto 1fr;gap:6px 10px;align-items:center;margin:16px 0 0;padding-top:12px;
+    border-top:1px solid rgba(var(--ink),.08);font-size:11px;line-height:1.4}
+  .legend dt,.legend dd{margin:0}
+  .legend dd{color:var(--muted)}
+  .legend .lg-key{padding:0 3px;border-radius:3px;background:var(--mark-bg);box-shadow:inset 0 -2px 0 var(--mark-line);color:var(--fg);font-weight:500}
+  .legend .lg-tip{border-bottom:1px dotted currentColor;color:var(--fg)}
+  .legend .lg-note{color:var(--muted)}
+  .legend .lg-sw{display:inline-block;width:12px;height:8px;border-radius:2px;margin-right:3px;vertical-align:middle}
+  .legend .lg-sw:last-child{margin-right:0}
   .ask{padding:8px 12px;border-top:1px solid rgba(var(--ink),.08)}
   .ask input{all:unset;box-sizing:border-box;display:block;width:100%;padding:8px 12px;border-radius:8px;
     background:rgba(var(--ink),.06);border:1px solid rgba(var(--ink),.12);color:var(--fg);font:300 13px/1.4 ${SANS};transition:border-color .12s ease}
@@ -184,19 +217,22 @@
   kbd{font:11px ${MONO};background:rgba(var(--ink),.1);border:1px solid rgba(var(--ink),.16);border-radius:4px;padding:0 4px;color:var(--strong)}
   .card{position:relative;background:rgba(var(--ink),.05);border:1px solid rgba(var(--ink),.08);border-radius:12px;padding:12px 16px;margin:8px 0;animation:in .18s ease}
   @keyframes in{from{opacity:0;transform:translateY(-4px)}to{opacity:1;transform:none}}
-  .meta{display:flex;justify-content:space-between;align-items:center;min-height:24px;font-size:12px;color:var(--muted);text-transform:uppercase;letter-spacing:.04em}
+  .meta{display:flex;justify-content:space-between;align-items:center;min-height:24px;padding-right:140px;font-size:12px;color:var(--muted);text-transform:uppercase;letter-spacing:.04em}
   .meta b{color:var(--strong);font-weight:500}
-  .status{font-variant-numeric:tabular-nums}
+  .status{font-variant-numeric:tabular-nums;text-transform:none}
   .tools{position:absolute;top:8px;right:8px;display:flex;gap:4px;padding:2px;border-radius:8px;
     background:rgba(var(--glass),.96);border:1px solid rgba(var(--ink),.12);box-shadow:0 4px 12px var(--shadow);
-    opacity:0;pointer-events:none;transition:opacity .12s ease}
-  .card:hover .tools,.card:focus-within .tools{opacity:1;pointer-events:auto}
-  .tools button{all:unset;display:inline-flex;align-items:center;gap:4px;min-height:24px;padding:4px 8px;box-sizing:border-box;border-radius:6px;
+    opacity:.62;pointer-events:auto;transition:opacity .12s ease}
+  .card:hover .tools,.card:focus-within .tools{opacity:1}
+  .tools button{all:unset;display:inline-flex;align-items:center;gap:4px;min-height:24px;padding:4px 5px;box-sizing:border-box;border-radius:6px;
     font:500 11px/16px ${SANS};color:var(--muted);cursor:pointer;white-space:nowrap}
+  .tools button span{display:none}
   .tools button[data-act=close]{padding:4px}
   .tools button:hover{background:rgba(var(--ink),.08);color:var(--strong)}
   .tools button:focus-visible{outline:2px solid var(--focus);outline-offset:0;color:var(--strong)}
   .tools svg{width:12px;height:12px;fill:none;stroke:currentColor;stroke-width:1.6;stroke-linecap:round;stroke-linejoin:round}
+  .tools [data-act=fold] svg{transition:transform .15s ease}
+  .card.old .tools [data-act=fold] svg{transform:rotate(180deg)}
   .src{margin:8px 0 4px;padding:4px 8px;border-left:3px solid var(--quote-line);border-radius:0 6px 6px 0;background:var(--quote-bg);
     color:var(--quote-fg);font-size:13px;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden}
   .src[role=button]{cursor:pointer;transition:background .12s ease}
@@ -220,7 +256,7 @@
   .cursor:after{content:"▍";animation:blink 1s steps(1) infinite;color:var(--strong)}
   @keyframes blink{50%{opacity:0}}
   ::highlight(lens-snip){background-color:#ffe066;color:#111}
-  .bar{height:2px;margin:8px -16px 0;background:rgba(var(--ink),.06);overflow:hidden;border-radius:2px}
+  .bar{height:3px;margin:8px -16px 0;background:rgba(var(--ink),.1);overflow:hidden;border-radius:2px}
   .bar i{display:block;height:100%;width:0;background:var(--acc);transition:width .25s ease}
   .card.old .body{max-height:5.6em;overflow:hidden;-webkit-mask-image:linear-gradient(#000 55%,transparent);mask-image:linear-gradient(#000 55%,transparent)}
   .card.old:not(.held):hover .body,.card.old:not(.held):focus-within .body{max-height:none;-webkit-mask-image:none;mask-image:none}
@@ -249,21 +285,53 @@
     border-radius:8px;box-shadow:0 6px 20px var(--shadow);font:500 12.5px/1.4 ${SANS};z-index:2147483647;opacity:0;transition:opacity .2s}
   .left .toast{right:auto;left:24px}
   .toast.on{opacity:1}
-  .cols{display:grid;grid-template-columns:1.15fr 1fr;gap:16px;align-items:start}
-  .cols .side{border-left:1px solid rgba(var(--ink),.1);padding-left:16px;font-size:13px;color:var(--fg)}
-  .full{margin-top:8px;border-top:1px solid rgba(var(--ink),.1);padding-top:8px}
-  .full:empty,.full:has(> h4:only-child){display:none}
-  @container lenspanel (max-width:520px){.cols{grid-template-columns:1fr}.cols .side{border-left:0;padding-left:0;border-top:1px solid rgba(var(--ink),.1);padding-top:8px}
-    .tools button span{display:none}.tools button{padding:4px}}
+  /* Every card is a document: adjustable main text and notes sizes, fixed 70/30 split. */
+  .body{font:300 var(--main-pt)/1.55 ${SANS}}
+  .body h4{font-size:var(--main-pt);margin:10px 0 3px}
+  .cols{display:grid;grid-template-columns:70% 30%;align-items:start}
+  .cols.solo{grid-template-columns:1fr}
+  .cols>.col{min-width:0;box-sizing:border-box;overflow-wrap:anywhere}
+  .cols>.main{padding-right:12px;max-width:68ch}
+  .cols.solo>.main{padding-right:0}
+  .cols>.side{background:rgba(var(--ink),.045);border:1px solid rgba(var(--ink),.09);border-radius:10px;padding:8px 10px;
+    font-size:var(--side-pt);font-weight:400;line-height:1.6;color:var(--fg);hyphens:auto;text-wrap:pretty}
+  .side h4{font-size:var(--side-pt);margin:0 0 4px;letter-spacing:.06em}
+  .side h5{font-size:var(--side-pt);margin:8px 0 3px;font-weight:600;letter-spacing:.06em;text-transform:uppercase;color:var(--strong)}
+  .side p,.side ul,.side ol{margin:2px 0}
+  .side ul,.side ol{padding-left:10px}
+  .side strong{color:var(--strong)}
+  .notes{margin-top:10px}
+  .notes:first-child{margin-top:0}
+  .side .notes-h{display:flex;align-items:center;gap:5px;margin:0 0 6px;font-size:var(--side-pt);font-weight:600;
+    letter-spacing:.1em;text-transform:uppercase;color:var(--muted)}
+  .notes-h:before{content:"";width:5px;height:5px;border-radius:50%;background:var(--quote-line);flex:none}
+  .side .note-tag{display:flex;align-items:center;gap:5px;margin:7px 0 3px;font-size:var(--side-pt);font-weight:600;
+    letter-spacing:.05em;text-transform:uppercase;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .note-tag:before{content:"";width:8px;height:1px;background:rgba(var(--ink),.35);flex:none}
+  .note{margin:0 0 5px;padding-left:6px;border-left:2px solid var(--quote-line);font-size:var(--side-pt);line-height:1.55;color:var(--fg);text-wrap:pretty}
+  .note:before{content:"↳";color:var(--muted);margin-right:3px}
+  .more{margin-top:10px;border-top:1px solid rgba(var(--ink),.1);padding-top:8px}
+  .gloss{margin-top:8px;border-top:1px solid rgba(var(--ink),.1);padding-top:6px}
+  .gloss dl{margin:0}
+  .gloss dt{font-weight:600;color:var(--strong);margin-top:3px}
+  .gloss dd{margin:0;color:var(--muted)}
+  @container lenspanel (max-width:520px){.tools button span{display:none}.tools button{padding:4px}}
   .list{container:lenspanel/inline-size}
-  .body .col:not(.side) > h4 + p:first-of-type,.body > h4:first-child + p{font-size:15.5px;line-height:1.5;font-weight:400;color:var(--strong)}
   .body mark.key{background:var(--mark-bg);color:inherit;padding:0 2px;border-radius:3px;box-shadow:inset 0 -2px 0 var(--mark-line)}
-  .body .term{border-bottom:1px dashed currentColor;cursor:help;position:relative;text-decoration:none}
-  .body .term[data-tip]:hover::after,.body .term[data-tip]:focus::after{content:attr(data-tip);position:absolute;left:0;top:calc(100% + 8px);z-index:5;
-    width:max-content;max-width:280px;padding:8px;border-radius:8px;font-size:12.5px;line-height:1.45;font-weight:300;
-    background:rgb(var(--glass));color:var(--fg);border:1px solid rgba(var(--ink),.16);box-shadow:0 8px 24px var(--shadow);white-space:normal}
+  .body .term[data-tip],.body .abbr[data-tip],.body .ent[data-tip]{border-bottom:1px dotted currentColor;cursor:help;text-decoration:none}
+  .body .term[data-tip]:focus-visible,.body .abbr[data-tip]:focus-visible,.body .ent[data-tip]:focus-visible{outline:2px solid var(--focus);outline-offset:1px}
   .body .ent{font-weight:500;color:var(--strong)}
-  .body p,.body li{transition:background .12s}
+  .hl{border-radius:2px;padding:0 1px;-webkit-box-decoration-break:clone;box-decoration-break:clone}
+  .hl-green{background:rgba(46,160,67,.22);box-shadow:inset 0 -2px 0 rgba(46,160,67,.55)}
+  .hl-blue{background:rgba(56,132,255,.22);box-shadow:inset 0 -2px 0 rgba(56,132,255,.55)}
+  .hl-red{background:rgba(229,72,77,.22);box-shadow:inset 0 -2px 0 rgba(229,72,77,.55)}
+  .hl-violet{background:rgba(148,92,214,.24);box-shadow:inset 0 -2px 0 rgba(148,92,214,.55)}
+  /* One fixed layer for every [data-tip] element; never clipped by the scrolling list. */
+  .tip{position:fixed;left:0;top:0;z-index:2147483647;max-width:min(300px,calc(100vw - 24px));padding:8px 10px;border-radius:8px;
+    background:rgb(var(--glass));color:var(--fg);border:1px solid rgba(var(--ink),.16);box-shadow:0 8px 24px var(--shadow);
+    font:400 12px/1.45 ${SANS};white-space:normal;pointer-events:none;opacity:0;transform:translateY(3px);transition:opacity .12s,transform .12s}
+  .tip.on{opacity:1;transform:none}
+  .body p,.body li{transition:background .12s;text-wrap:pretty}
   .body li:hover{background:rgba(var(--ink),.04);border-radius:4px}
   .toast.above{bottom:132px} /* panel open: sit above the follow-up input and footer */
   @media (prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important;scroll-behavior:auto!important}}`;
@@ -309,6 +377,12 @@
       <div class="list"><div class="empty">
         <p class="lead">Выделите текст на странице</p>
         <dl class="keys">${EMPTY_KEYS.map(([k, t]) => `<dt><kbd>${esc(k)}</kbd></dt><dd>${esc(t)}</dd>`).join('')}</dl>
+        <dl class="legend" aria-label="Обозначения в ответах">
+          <dt><span class="lg-key">важное</span></dt><dd>ключевой фрагмент</dd>
+          <dt><span class="lg-tip">термин</span></dt><dd>термин или аббревиатура: подсказка при наведении</dd>
+          <dt><span class="lg-note">↳</span></dt><dd>заметка на полях</dd>
+          <dt><span class="lg-sw hl-green"></span><span class="lg-sw hl-blue"></span><span class="lg-sw hl-red"></span><span class="lg-sw hl-violet"></span></dt><dd>цветовые метки</dd>
+        </dl>
       </div></div>
       <div class="ask"><input type="text" placeholder="Спросить дальше… (Enter)" aria-label="Задать уточняющий вопрос" autocomplete="off" spellcheck="false"></div>
       <footer><span><kbd>/</kbd> скрыть</span><span><kbd>j</kbd><kbd>k</kbd> прокрутка</span><span><kbd>c</kbd> копировать</span>
@@ -345,12 +419,64 @@
       b.addEventListener('click', () => { hideChip(); command(mode); });
       chip.appendChild(b);
     }
+    tipEl = document.createElement('div');
+    tipEl.className = 'tip';
+    tipEl.id = 'lens-tip';
+    tipEl.setAttribute('role', 'tooltip');
     wireResize();
     wireAsk();
-    wrap.append(panel, pill, chip, shield);
+    wireTips();
+    wrap.append(panel, pill, chip, shield, tipEl);
     root.append(style, wrap);
     updatePill();
     document.documentElement.appendChild(host);
+  }
+
+  // Terms, abbreviations and entities share one fixed tooltip layer so it is not clipped
+  // by the queued cards' scroll container and never changes the card's layout.
+  function hideTip() {
+    tipEl?.classList.remove('on');
+    if (tipOwner) { tipOwner.removeAttribute('aria-describedby'); tipOwner = null; }
+  }
+  function placeTip(el) {
+    const r = el.getBoundingClientRect();
+    const w = tipEl.offsetWidth;
+    const h = tipEl.offsetHeight;
+    const x = Math.min(Math.max(8, r.left), Math.max(8, innerWidth - w - 8));
+    let y = r.bottom + 6;
+    if (y + h > innerHeight - 8) y = r.top - h - 6;
+    tipEl.style.left = `${x}px`;
+    tipEl.style.top = `${Math.max(8, y)}px`;
+  }
+  function showTip(el) {
+    const text = el.getAttribute('data-tip');
+    if (!text || !tipEl) return;
+    if (tipOwner && tipOwner !== el) tipOwner.removeAttribute('aria-describedby');
+    tipOwner = el;
+    el.setAttribute('aria-describedby', 'lens-tip');
+    tipEl.textContent = text;
+    tipEl.classList.add('on');
+    placeTip(el);
+  }
+  function wireTips() {
+    panel.addEventListener('mouseover', (e) => {
+      const el = e.target instanceof Element ? e.target.closest('[data-tip]') : null;
+      if (el) showTip(el);
+    });
+    panel.addEventListener('mouseout', (e) => {
+      const el = e.target instanceof Element ? e.target.closest('[data-tip]') : null;
+      const to = e.relatedTarget;
+      if (el && !(to && to.nodeType && el.contains(to))) hideTip();
+    });
+    panel.addEventListener('focusin', (e) => {
+      const el = e.target instanceof Element ? e.target.closest('[data-tip]') : null;
+      if (el) showTip(el);
+    });
+    panel.addEventListener('focusout', (e) => {
+      const el = e.target instanceof Element ? e.target.closest('[data-tip]') : null;
+      if (el) hideTip();
+    });
+    list.addEventListener('scroll', hideTip, { passive: true });
   }
 
   async function applySettings() {
@@ -366,6 +492,8 @@
   function paintUi() {
     if (!panel) return;
     panel.style.setProperty('--a', Math.max(0.6, ui.opacity ?? 0.8));
+    panel.style.setProperty('--main-pt', `${Math.min(16, Math.max(8, Number(ui.mainPt) || 10))}pt`);
+    panel.style.setProperty('--side-pt', `${Math.min(12, Math.max(5, Number(ui.sidePt) || 6))}pt`);
     if (!dragging) setWidth(ui.width ?? 440);
     const theme = ui.theme === 'dark' || ui.theme === 'light' ? ui.theme : 'auto';
     wrap.classList.remove('t-auto', 't-dark', 't-light');
@@ -469,6 +597,7 @@
     visible = on;
     panel.classList.toggle('on', on);
     updatePill();
+    if (!on) hideTip();
     if (on) applySettings();
     if (persist) chrome.runtime.sendMessage({ type: 'setOpen', open: on }).catch(() => {});
   }
@@ -589,6 +718,7 @@
     card.port = null;
     const i = cards.indexOf(card);
     if (i >= 0) cards.splice(i, 1);
+    if (tipOwner && card.el.contains(tipOwner)) hideTip();
     card.el.remove();
     if (!cards.length) { empty.style.display = ''; if (hadFocus) askInput.focus(); return; }
     if (i === 0 && cards[0].el.classList.contains('old')) setFold(cards[0], false, false);
@@ -612,6 +742,35 @@
     flashTimer = setTimeout(() => CSS.highlights.delete('lens-flash'), 900);
   }
 
+  // Lines starting with ">> " leave the main flow and become right-column margin notes.
+  function splitNotes(src) {
+    const main = [];
+    const notes = [];
+    let fenced = false;
+    for (const line of src.replace(/\r/g, '').split('\n')) {
+      if (/^\s*```/.test(line)) fenced = !fenced;
+      const m = !fenced && line.match(/^\s*>>\s?(.*)$/);
+      if (m) { if (m[1].trim()) notes.push(m[1].trim()); }
+      else main.push(line);
+    }
+    return { main: main.join('\n'), notes };
+  }
+  function notesHtml(notes, glossary) {
+    if (!notes.length) return '';
+    const groups = new Map();
+    for (const { text, group } of notes) {
+      if (!groups.has(group)) groups.set(group, []);
+      groups.get(group).push(text);
+    }
+    const body = [...groups].map(([group, items]) => `${group ? `<h6 class="note-tag" title="${esc(group)}">${esc(group)}</h6>` : ''}${
+      items.map((n) => `<div class="note">${inline(n, glossary)}</div>`).join('')}`).join('');
+    return `<section class="notes" aria-label="Заметки"><h5 class="notes-h">Заметки</h5>${body}</section>`;
+  }
+  function glossaryHtml(g) {
+    if (!g.size) return '';
+    return `<div class="gloss"><h5>Глоссарий</h5><dl>${[...g.values()].map(({ name, def }) => `<dt>${name}</dt><dd>${def}</dd>`).join('')}</dl></div>`;
+  }
+
   // opts: range (page text the card came from), card (previous card text for ask), fresh (bypass cache).
   function run(mode, selection, context, highlightId, opts = {}) {
     show(true);
@@ -621,6 +780,7 @@
     let titles = [];
     let parts = [];
     let finished = [];
+    let complete = false;
     // Sections stream in parallel; a pending section shows a placeholder until its first tokens arrive.
     const compose = () => titles.map((t, i) => {
       const head = t ? `## ${t}\n` : '';
@@ -630,13 +790,44 @@
     const paint = () => {
       frame = 0;
       if (selectingInCard()) { frame = setTimeout(paint, 250); return; }
+      hideTip();
       const SKEL = '<span class="skel"></span><span class="skel" style="--sw:70%"></span>';
+      const glossary = new Map();
+      const notes = [];
+      const seenNotes = new Set();
+      const take = (src, group) => {
+        const s = splitNotes(src);
+        for (const n of s.notes) {
+          const key = n.replace(/\s+/g, ' ').trim();
+          if (key && !seenNotes.has(key)) { seenNotes.add(key); notes.push({ text: n, group: group || '' }); }
+        }
+        return s.main;
+      };
+      const sec = (i) => {
+        if (titles[i] === undefined) return '';
+        const head = titles[i] ? `<h4>${esc(titles[i])}</h4>` : '';
+        if (!parts[i]) return finished[i] ? head : head + SKEL;
+        return head + md(take(parts[i], titles[i]), glossary);
+      };
+      let main;
+      let side;
       if (mode === 'page' && titles.length) {
-        const sec = (i) => (titles[i] === undefined ? '' : `<h4>${esc(titles[i])}</h4>${parts[i] ? md(parts[i]) : (finished[i] ? '' : SKEL)}`);
-        setHTML(card.body, `<div class="cols"><div class="col">${sec(0)}</div><div class="col side">${sec(1)}</div></div><div class="full">${sec(2)}</div>`);
+        // Sections 0 and 2 are the main column; the whole of section 1 is the notes column.
+        main = sec(0) + (titles[2] === undefined ? '' : `<div class="more">${sec(2)}</div>`);
+        const right = titles[1] === undefined ? '' : (() => {
+          const head = titles[1] ? `<h4>${esc(titles[1])}</h4>` : '';
+          return !parts[1] ? (finished[1] ? head : head + SKEL) : head + md(take(parts[1], titles[1]), glossary);
+        })();
+        side = right + notesHtml(notes, glossary) + glossaryHtml(glossary);
       } else {
-        setHTML(card.body, md(titles.length ? compose() : card.text).replace(/<p>%%SKEL%%<\/p>/g, SKEL));
+        main = titles.length ? titles.map((_, i) => sec(i)).join('') : md(take(card.text, MODES[mode]?.label || ''), glossary);
+        side = notesHtml(notes, glossary) + glossaryHtml(glossary);
       }
+      // An empty notes column would waste 30% of the card. Mind maps use the full width at once;
+      // other cards settle into one column when the stream ends, so text does not jump mid-answer.
+      const solo = !side && (complete || mode === 'mindmap');
+      const sideHtml = solo ? '' : `<aside class="col side" aria-label="Пояснения и заметки">${side}</aside>`;
+      setHTML(card.body, `<div class="cols${solo ? ' solo' : ''}"><div class="col main">${main}</div>${sideHtml}</div>`);
       if (titles.length) card.bar.style.width = `${Math.max(6, (100 * finished.filter(Boolean).length) / titles.length)}%`;
     };
     let port;
@@ -653,7 +844,7 @@
         titles = m.titles;
         parts = titles.map(() => '');
         finished = titles.map(() => false);
-        card.status.textContent = titles.length > 1 ? `${titles.length} параллельно…` : 'думаю…';
+        card.status.textContent = titles.length > 1 ? `0/${titles.length}…` : 'думаю…';
         paint();
       } else if (m.type === 'delta' || m.type === 'section') {
         parts[m.section] = m.text;
@@ -666,10 +857,14 @@
         // Keep per-section structure (needed for the two-column page summary).
         if (m.sections && m.titles) { titles = m.titles; parts = m.sections; finished = titles.map(() => true); } else titles = [];
         card.text = m.text;
+        complete = true;
         if (frame) cancelAnimationFrame(frame);
         paint();
-        const failed = (m.errors || []).filter(Boolean);
-        if (failed.length) card.body.insertAdjacentHTML('beforeend', `<p class="err">Разделов с ошибкой: ${failed.length}. ${esc(failed[0])}</p>`);
+        const failed = (m.errors || []).map((e, i) => (e ? i : -1)).filter((i) => i >= 0);
+        if (failed.length) {
+          const names = failed.map((i) => titles[i] || `раздел ${i + 1}`).join(', ');
+          card.body.insertAdjacentHTML('beforeend', `<p class="err">Не удалось: ${esc(names)}. Нажмите «Заново».</p>`);
+        }
         card.body.classList.remove('cursor');
         card.el.querySelector('.bar')?.remove();
         card.status.textContent = m.cached ? 'из кэша' : `${((performance.now() - t0) / 1000).toFixed(1)}s`;
@@ -759,7 +954,9 @@
     const id = uid();
     pageHL?.add(range);
     try {
-      chrome.runtime.sendMessage({ type: 'highlight', key: pageKey(), id, text, raw, mode, page: pageInfo() });
+      // Await the reply: background enqueues the highlight before it answers, so the AI card
+      // cannot reach Slack ahead of the highlight it replies to.
+      await chrome.runtime.sendMessage({ type: 'highlight', key: pageKey(), id, text, raw, mode, page: pageInfo() });
     } catch { toast(RELOAD_HINT); }
     return id;
   }
@@ -855,6 +1052,7 @@
   }
 
   function clearCards() {
+    hideTip();
     for (const c of cards) c.port?.disconnect();
     cards.length = 0;
     for (const el of list.querySelectorAll('.card')) el.remove();

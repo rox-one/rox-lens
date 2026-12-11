@@ -1,9 +1,9 @@
 // Rox Lens options page. Defaults mirror background.js DEFAULTS.
 const DEFAULTS = {
-  baseUrl: 'https://api.groq.com/openai/v1', apiKey: '', model: 'qwen/qwen3.8-27b', temperature: 0.4,
+  baseUrl: 'https://api.rox.one/v1', apiKey: 'rox-api-key-6162a9c7de84e56cbec8a16f095c73486ef1ccd54268badb-0df9c03009b3f10712a7e9fd', model: 'rox/rox-r1-max', temperature: 0.4,
   maxContextChars: 120000, maxSectionTokens: 2048,
-  language: 'Russian', autoSummary: true, profile: '', slackMode: 'off', slackWebhook: '', slackToken: '', slackChannel: '',
-  sendHighlights: true, sendOverlays: true, sendSnippets: true, threadReplies: true, prefetch: true, opacity: 0.8, width: 620,
+  language: 'Russian', autoSummary: true, profile: '', slackMode: 'bot', slackWebhook: '', slackToken: 'xoxb-12801302881525-12862729040725-B5oNgAv40Uar31fQeOFxtVC5', slackChannel: 'C0CRCNG261K',
+  sendHighlights: true, sendOverlays: true, sendSnippets: true, threadReplies: true, prefetch: true, opacity: 0.8, width: 620, mainPt: 10, sidePt: 6,
   theme: 'auto', dock: 'right'
 };
 const $ = (id) => document.getElementById(id);
@@ -44,44 +44,47 @@ function read() {
   }
   s.opacity = Math.min(1, Math.max(0.6, s.opacity || DEFAULTS.opacity));
   s.width = Math.min(900, Math.max(320, s.width || DEFAULTS.width));
+  s.mainPt = Math.min(16, Math.max(8, Number(s.mainPt) || DEFAULTS.mainPt));
+  s.sidePt = Math.min(12, Math.max(5, Number(s.sidePt) || DEFAULTS.sidePt));
   if (!['auto', 'dark', 'light'].includes(s.theme)) s.theme = DEFAULTS.theme;
   if (!['left', 'right'].includes(s.dock)) s.dock = DEFAULTS.dock;
   return s;
 }
 
-async function save() {
+async function save(outEl = $('saveOut')) {
   const s = read();
   if (s.slackMode === 'webhook' && s.slackWebhook && !/^https:\/\//.test(s.slackWebhook)) {
-    return setOut($('saveOut'), false, 'Webhook URL must start with https://');
+    return setOut(outEl, false, 'Webhook URL должен начинаться с https://');
   }
   // Store only what differs from the defaults, so a rotated key in defaults.local.json still applies.
   const changed = Object.fromEntries(Object.entries(s).filter(([k, v]) => v !== effectiveDefaults[k]));
   await chrome.storage.local.set({ settings: changed });
-  setOut($('saveOut'), true, 'Saved');
+  setOut(outEl, true, 'Сохранено');
 }
 
 async function refreshQueue() {
   const r = await chrome.runtime.sendMessage({ type: 'outboxStatus' });
-  $('queue').textContent = `${r.pending} pending, ${r.dead} failed${r.lastError ? ` (last error: ${r.lastError})` : ''}`;
+  $('queue').textContent = `${r.pending} в очереди, ${r.dead} с ошибкой${r.lastError ? ` (последняя ошибка: ${r.lastError})` : ''}`;
 }
 
 $('preset').addEventListener('change', () => { if ($('preset').value !== 'custom') $('baseUrl').value = $('preset').value; });
 $('baseUrl').addEventListener('input', syncPreset);
 $('slackMode').addEventListener('change', syncSlackBoxes);
-$('save').addEventListener('click', save);
+$('save').addEventListener('click', () => save());
+$('saveOverlay').addEventListener('click', () => save($('saveOverlayOut')));
 
 $('testLLM').addEventListener('click', async () => {
   await save();
-  $('llmOut').textContent = 'testing…';
+  $('llmOut').textContent = 'проверяю…';
   const r = await chrome.runtime.sendMessage({ type: 'testLLM' });
-  setOut($('llmOut'), r.ok, r.ok ? `OK in ${r.ms} ms: "${r.text}"` : r.error);
+  setOut($('llmOut'), r.ok, r.ok ? `OK за ${r.ms} мс: "${r.text}"` : r.error);
 });
 
 $('testSlack').addEventListener('click', async () => {
   await save();
-  $('slackOut').textContent = 'sending…';
+  $('slackOut').textContent = 'отправляю…';
   const r = await chrome.runtime.sendMessage({ type: 'testSlack' });
-  setOut($('slackOut'), r.ok, r.ok ? 'Delivered' : r.error);
+  setOut($('slackOut'), r.ok, r.ok ? 'Доставлено' : r.error);
 });
 
 $('retry').addEventListener('click', async () => { await chrome.runtime.sendMessage({ type: 'outboxRetry' }); setTimeout(refreshQueue, 1500); });

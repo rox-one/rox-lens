@@ -1,3 +1,4 @@
 defaults.local.json
 node_modules/
-tests/overlay.png
+tests/*.png
+.DS_Store
