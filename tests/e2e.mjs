@@ -60,7 +60,7 @@ try {
     /^rox-api-key-\w{20,}/.test(defaults.apiKey) && defaults.slackMode === 'bot' &&
     /^xoxb-\d+-\d+-/.test(defaults.slackToken) && defaults.slackChannel === 'C0CRCNG261K',
     `base=${defaults.baseUrl} model=${defaults.model} key=${defaults.apiKey ? 'set' : 'empty'} slack=${defaults.slackMode}/${defaults.slackChannel}`);
-  check('manifest 0.4.0 allows api.rox.one', manifest.version === '0.4.0' && manifest.host_permissions.includes('https://api.rox.one/*'), manifest.version);
+  check('manifest 0.5.0 allows api.rox.one', manifest.version === '0.5.0' && manifest.host_permissions.includes('https://api.rox.one/*'), manifest.version);
 
   // The settings surface, not only getSettings(), must show the new defaults.
   const extId = await sw.evaluate(() => chrome.runtime.id);
@@ -462,6 +462,17 @@ try {
     hiddenBefore && drainedE && badgeOk && openedByBadge && summaryDone && summary.open && summary.cols === 2 && summary.mainHead === 'Главное' && summary.sideHead === 'Что это значит' && summary.notes === 0 && /Margin note: TTL/.test(summary.main) && llmCalls.length === callsE + 3 && hooks.length === hooksE,
     `hidden=${hiddenBefore} badge=${badgeOk} opened=${openedByBadge} done=${summaryDone} ${JSON.stringify(summary)} calls +${llmCalls.length - callsE} new hooks ${JSON.stringify(hooks.slice(hooksE).map((h) => h.text.slice(0, 30)))}`);
 
+  // P2-1: Again on the auto Сводка card retries locally — fresh calls, no Slack posts.
+  const callsA = llmCalls.length;
+  const hooksA = hooks.length;
+  const againAuto = await center('.card .tools [data-act=again]');
+  await page.mouse.move(againAuto.x, againAuto.y);
+  await page.waitForTimeout(150);
+  await page.mouse.click(againAuto.x, againAuto.y);
+  const autoOk = await waitFor(async () => llmCalls.length === callsA + 3 && (await newestDone()), 15000);
+  check('P2-1: Again on the auto summary retries locally (+3 calls, hooks unchanged)',
+    autoOk && hooks.length === hooksA, `calls +${llmCalls.length - callsA} hooks +${hooks.length - hooksA}`);
+
   // Card close: the toolbar ✕ removes the card; with no cards left the empty state returns.
   const cardsBefore = await shadow(`r.querySelectorAll('.card').length`);
   const cardMid = await center('.card');
@@ -514,11 +525,17 @@ try {
     return r;
   });
   check('sw deliver defers an overlay whose highlight is still queued', deferRes?.defer === true, JSON.stringify(deferRes));
+  // P2-2: an overlay whose parent can never resolve is dropped without touching the network.
+  const fatalRes = await sw.evaluate(async () => {
+    await chrome.storage.local.set({ outbox: [] });
+    return deliver({ kind: 'overlay', mode: 'quick', text: 't', source: 's', page: {}, parentId: 'gone-xyz' }, { slackMode: 'bot', slackToken: 'x', slackChannel: 'C', threadReplies: true });
+  });
+  check('sw deliver drops an overlay with an unresolvable parent', fatalRes?.fatal === 'parent_failed', JSON.stringify(fatalRes));
   const truncRes = await sw.evaluate(() => {
     const p = buildPayload({ kind: 'overlay', mode: 'quick', text: ('P' + 'x'.repeat(3000) + '\n\n').repeat(60), source: 's', page: { url: 'http://e/', title: 't' } });
-    return p.blocks.at(-1).text.text.slice(-60);
+    return { tail: p.blocks.at(-1).text.text.slice(-60), n: p.blocks.length };
   });
-  check('sw buildPayload caps a huge overlay with a truncation note', /\(truncated, see panel\)/.test(truncRes), truncRes);
+  check('sw buildPayload caps a huge overlay with a truncation note (46 blocks max)', /\(truncated, see panel\)/.test(truncRes.tail) && truncRes.n <= 46, `tail=${truncRes.tail} blocks=${truncRes.n}`);
 
   // ---- Options queue: pause, resume on save, drop. Runs on /article after the legend check. ----
   await sw.evaluate(async () => {
@@ -582,6 +599,82 @@ try {
   const joinOk = await waitFor(() => llmCalls.length === callsF + 4, 15000);
   const joinDone = await waitFor(() => shadow(`r && /s$|из кэша/.test(r.querySelector('.card .status')?.textContent || '')`), 10000);
   check('q joins the prefetched job: card done, exactly +3 more calls', joinOk && joinDone, `calls +${llmCalls.length - callsF}`);
+  // Ask with zero cards: clearing the panel leaves the <card> slot empty, and the
+  // follow-up still answers as an Ответ card.
+  const midZ = await center('.panel');
+  await page.mouse.move(midZ.x, midZ.y);
+  await page.evaluate(() => getSelection().removeAllRanges());
+  await page.keyboard.press('x');
+  const zeroOk = await waitFor(() => shadow(`r.querySelectorAll('.card').length === 0`), 3000);
+  const callsZ = llmCalls.length;
+  await isolated(`(r.querySelector('.ask input').focus(), true)`);
+  await page.keyboard.type('What is a cache?');
+  await page.keyboard.press('Enter');
+  const askZeroSent = await waitFor(() => llmCalls.length === callsZ + 1, 8000);
+  const askZeroMsg = llmCalls.at(-1)?.messages?.[1]?.content || '';
+  await waitFor(newestDone, 10000);
+  const askZeroLabel = await shadow(`r.querySelector('.card .meta b').textContent`);
+  await page.keyboard.press('Escape'); // clears + blurs the ask input, same as check C
+  const askZeroBlurred = await shadow(`r.activeElement === null`);
+  check('ask with zero cards sends (нет предыдущей карточки) and makes an Ответ card',
+    zeroOk && askZeroSent && askZeroLabel === 'Ответ' && /\(нет предыдущей карточки\)/.test(askZeroMsg) && askZeroBlurred,
+    `zero=${zeroOk} label=${askZeroLabel} blurred=${askZeroBlurred} ${askZeroMsg.slice(0, 120).replace(/\n/g, ' | ')}`);
+
+  // Full failure: every section prompt contains ТОЛЬКО раздел, so arming that scope fails all four.
+  await fetch(`http://127.0.0.1:8765/fail?scope=${encodeURIComponent('ТОЛЬКО раздел')}`);
+  const callsF2 = llmCalls.length;
+  // Cache keys are exact-selection strings, so ranges must stay unique across checks.
+  await page.evaluate(() => { const p = document.getElementById('p').firstChild; getSelection().setBaseAndExtent(p, 10, p, 70); });
+  await page.keyboard.press('q');
+  const failOk = await waitFor(async () => llmCalls.length === callsF2 + 4 && /ошибка/.test(await shadow(`r.querySelector('.card .status')?.textContent || ''`)), 15000);
+  const failCard = await shadow(`(() => { const c = r.querySelector('.card'); return { err: c.querySelector('.err')?.textContent || '' }; })()`);
+  await fetch('http://127.0.0.1:8765/fail?off=1');
+  check('full failure of all 4 sections reports ошибка with a non-empty error (+4 calls)',
+    failOk && failCard.err.length > 0, `err=${failCard.err.slice(0, 60)} calls +${llmCalls.length - callsF2}`);
+
+  // Width extremes: the stored width applies on toggle, edge to edge.
+  for (const w of [380, 900, 580]) {
+    await setWidth(w);
+    const shownW = await shadow(`Math.round(r.querySelector('.panel').getBoundingClientRect().width)`);
+    check(`width ${w} applies on toggle`, Math.abs(shownW - w) <= 2, `panel=${shownW}`);
+  }
+
+  // Key-gating: with keysRequirePanel, hidden-panel letter keys send nothing; shown-panel q works.
+  await sw.evaluate(async () => { const { settings } = await chrome.storage.local.get('settings'); await chrome.storage.local.set({ settings: { ...settings, keysRequirePanel: true } }); });
+  await page.keyboard.press('/'); // hide
+  await page.keyboard.press('/'); // show: pulls keysRequirePanel into the overlay
+  await page.keyboard.press('/'); // hide for the probe
+  await page.evaluate(() => { const p = document.getElementById('p').firstChild; getSelection().setBaseAndExtent(p, 0, p, 10); });
+  const callsK = llmCalls.length;
+  const cardsK = await shadow(`r.querySelectorAll('.card').length`);
+  await page.keyboard.press('q');
+  await page.waitForTimeout(800);
+  check('keysRequirePanel: hidden-panel q sends nothing and adds no card',
+    llmCalls.length === callsK && (await shadow(`r.querySelectorAll('.card').length`)) === cardsK,
+    `calls +${llmCalls.length - callsK}`);
+  await page.keyboard.press('/'); // show; the 10-char selection persists
+  await page.keyboard.press('q');
+  const gateOk = await waitFor(() => llmCalls.length === callsK + 4, 15000);
+  const gateDone = await waitFor(newestDone, 10000);
+  check('keysRequirePanel: shown-panel q streams a card (+4 calls)', gateOk && gateDone, `calls +${llmCalls.length - callsK}`);
+
+  // Editor guard: a focused CodeMirror pane swallows Lens keys even with the panel open.
+  await page.evaluate(() => {
+    const d = document.createElement('div');
+    d.className = 'cm-editor'; d.tabIndex = 0; d.textContent = 'x'; d.id = 'lens-ed';
+    document.body.appendChild(d);
+    document.getElementById('lens-ed').focus();
+    const p = document.getElementById('p').firstChild;
+    getSelection().setBaseAndExtent(p, 20, p, 30);
+  });
+  const callsG = llmCalls.length;
+  await page.keyboard.press('q');
+  await page.waitForTimeout(500);
+  check('editor guard: q inside .cm-editor sends nothing', llmCalls.length === callsG, `calls +${llmCalls.length - callsG}`);
+  await page.evaluate(() => { document.getElementById('lens-ed')?.remove(); if (document.activeElement) document.activeElement.blur(); });
+  await sw.evaluate(async () => { const { settings } = await chrome.storage.local.get('settings'); await chrome.storage.local.set({ settings: { ...settings, keysRequirePanel: false } }); });
+  await page.keyboard.press('/'); // hide
+  await page.keyboard.press('/'); // show: pulls the restored value into the overlay
 } finally {
   console.log(results.join('\n'));
   console.log(`hooks=${hooks.length} llmCalls=${llmCalls.length}`);

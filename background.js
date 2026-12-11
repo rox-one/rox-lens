@@ -28,7 +28,8 @@ const DEFAULTS = {
   mainPt: 10,
   sidePt: 8,
   theme: 'auto', // auto | dark | light
-  dock: 'right' // right | left
+  dock: 'right', // right | left
+  keysRequirePanel: false,
 };
 const WIDTH_MIN = 380;
 const WIDTH_MAX = 900;
@@ -383,6 +384,7 @@ chrome.runtime.onConnect.addListener((port) => {
         job.partial.forEach((p, i) => { if (p) send({ type: job.finished[i] ? 'section' : 'delta', section: i, text: p }); });
         job.listeners.add(send);
         job.owners += 1;
+        job.speculative = false;
         detach = () => {
           detach = () => {};
           job.listeners.delete(send);
@@ -582,6 +584,7 @@ async function deliver(item, s) {
     else {
       const { outbox = [] } = await chrome.storage.local.get('outbox');
       if (outbox.some((h) => h.kind === 'highlight' && h.highlightId === item.parentId)) return { defer: true };
+      return { fatal: 'parent_failed' };
     }
   }
   const res = await fetch('https://slack.com/api/chat.postMessage', {
@@ -721,7 +724,7 @@ chrome.runtime.onMessage.addListener((msg, sender, reply) => {
         const { overlayOpen = false } = await chrome.storage.local.get('overlayOpen');
         return reply({
           opacity: s.opacity, width: s.width, mainPt: s.mainPt, sidePt: s.sidePt, theme: s.theme, dock: s.dock, overlayOpen, autoSummary: s.autoSummary,
-          slackMode: s.slackMode, sendHighlights: s.sendHighlights, sendSnippets: s.sendSnippets
+        slackMode: s.slackMode, sendHighlights: s.sendHighlights, sendSnippets: s.sendSnippets, keysRequirePanel: s.keysRequirePanel
         });
       }
       case 'setOpen':

@@ -151,7 +151,7 @@
   const cards = [];
   let activeCard = null; // newest card answers follow-ups; mousedown/focusin retarget it
   // Mirrors the `ui` reply from background; content scripts cannot read storage directly.
-  const ui = { opacity: 0.8, width: 580, theme: 'auto', dock: 'right', slackMode: 'off', sendHighlights: true, sendSnippets: true, mainPt: 10, sidePt: 8 };
+  const ui = { opacity: 0.8, width: 580, theme: 'auto', dock: 'right', slackMode: 'off', sendHighlights: true, sendSnippets: true, mainPt: 10, sidePt: 8, keysRequirePanel: false };
 
   // Theme tokens. Chrome is monochrome like the logo; yellow (--hl*) is reserved for highlights:
   // page highlights, ==key== marks and the quote bar. --ink is the RGB for translucent lines and fills.
@@ -625,7 +625,7 @@
     panel.classList.toggle('on', on);
     if (on) pill.classList.remove('ready');
     updatePill();
-    if (!on) hideTip();
+    if (!on) cancelTip();
     if (on) applySettings();
     if (persist) chrome.runtime.sendMessage({ type: 'setOpen', open: on }).catch(() => {});
   }
@@ -740,7 +740,7 @@
       const failed = card.done && ok ? (card.failed || []).filter((i) => i >= 0 && i < card.titles.length) : [];
       card.port?.disconnect();
       card.port = null;
-      run(r.mode, r.selection, r.context, r.highlightId, { range: card.range, card: r.card, fresh: true, reuse: card, ...(failed.length ? { subset: failed } : {}) });
+      run(r.mode, r.selection, r.context, r.highlightId, { range: card.range, card: r.card, fresh: true, auto: r.auto, reuse: card, ...(failed.length ? { subset: failed } : {}) });
     } else if (act === 'fold') {
       setFold(card, !card.el.classList.contains('old'), true);
     } else if (act === 'close') {
@@ -839,12 +839,12 @@
       setFold(card, false, false);
       card.done = false;
       card.failed = null;
-      card.req = { mode, selection, context, highlightId, card: opts.card };
+      card.req = { mode, selection, context, highlightId, card: opts.card, auto: !!opts.auto };
       activeCard = card;
       refreshAskHint();
     } else {
       card = makeCard(mode, (mode === 'overview' || mode === 'page') && !highlightId ? document.title : selection, highlightId, opts.range || null);
-      card.req = { mode, selection, context, highlightId, card: opts.card };
+      card.req = { mode, selection, context, highlightId, card: opts.card, auto: !!opts.auto };
     }
     let frame = 0;
     let titles = [];
@@ -996,10 +996,10 @@
   // ============ SELECTION & HIGHLIGHTS ============
   let lastPointer = null;
   window.addEventListener('mousedown', (e) => { if (e.isTrusted) lastPointer = null; }, true);
-  window.addEventListener('mousemove', (e) => { if (e.buttons) lastPointer = { x: e.clientX, y: e.clientY }; }, { passive: true, capture: true });
+  window.addEventListener('mousemove', (e) => { if (e.buttons) lastPointer = { x: e.clientX, y: e.clientY, t: Date.now() }; }, { passive: true, capture: true });
   window.addEventListener('keydown', (e) => { if (e.shiftKey) lastPointer = null; }, true); // keyboard selection
   function clampToPanelEdge(sel, range) {
-    if (!host || !visible || !lastPointer) return range;
+    if (!host || !visible || !lastPointer || Date.now() - (lastPointer.t || 0) > 1500) return range;
     // Chrome extends a drag that ends over the overlay to the last text of the page; detect it by where the drag ended.
     const edge = panel.getBoundingClientRect();
     const overPanelEnd = lastPointer.x >= edge.left && lastPointer.x <= edge.right && lastPointer.y >= edge.top && lastPointer.y <= edge.bottom;
@@ -1065,6 +1065,8 @@
   }
 
   // Re-color saved highlights by finding their text again (no DOM changes).
+  // Every exact occurrence is scored by rare-word overlap in the surrounding
+  // context (200 chars each side, excluding the match itself); best wins, ties go first.
   function findRange(text) {
     const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT, {
       acceptNode: (n) => (n.parentElement && !n.parentElement.closest('script,style,noscript,textarea,lens-overlay') ? 1 : 2)
@@ -1072,19 +1074,47 @@
     const nodes = [];
     let full = '';
     for (let n = walker.nextNode(); n; n = walker.nextNode()) { nodes.push([n, full.length]); full += n.data; }
-    const start = full.indexOf(text);
-    if (start < 0) return null;
-    const end = start + text.length;
+    if (!text) return null;
+    const starts = [];
+    for (let i = full.indexOf(text); i >= 0; i = full.indexOf(text, i + 1)) starts.push(i);
+    if (!starts.length) return null;
     const at = (pos) => { for (let i = nodes.length - 1; i >= 0; i--) if (nodes[i][1] <= pos) return [nodes[i][0], pos - nodes[i][1]]; return null; };
-    const a = at(start);
-    const b = at(end);
-    if (!a || !b) return null;
-    const r = document.createRange();
-    r.setStart(a[0], Math.min(a[1], a[0].data.length));
-    r.setEnd(b[0], Math.min(b[1], b[0].data.length));
-    return r;
+    const toRange = (start) => {
+      const end = start + text.length;
+      const a = at(start);
+      const b = at(end);
+      if (!a || !b) return null;
+      const r = document.createRange();
+      r.setStart(a[0], Math.min(a[1], a[0].data.length));
+      r.setEnd(b[0], Math.min(b[1], b[0].data.length));
+      return r;
+    };
+    if (starts.length === 1) return toRange(starts[0]);
+    const words = [...new Set(String(text).toLowerCase().split(/[^\p{L}\p{N}_]+/u).filter((w) => w.length > 4))];
+    let best = starts[0];
+    let bestScore = -1;
+    for (const s of starts) {
+      const ctx = (full.slice(Math.max(0, s - 200), s) + ' ' + full.slice(s + text.length, s + text.length + 200)).toLowerCase();
+      let score = 0;
+      for (const w of words) if (ctx.includes(w)) score++;
+      if (score > bestScore) { bestScore = score; best = s; }
+    }
+    return toRange(best);
   }
 
+  let restoreObserver = null;
+  let restoreDebounce = 0;
+  // Bounded re-restore for late DOM (SPA, lazy content): childList+subtree on body,
+  // 800ms debounce, hard stop after 30s or when nothing remains unrestored.
+  function armRestoreWatch() {
+    if (restoreObserver || !document.body) return;
+    restoreObserver = new MutationObserver(() => {
+      clearTimeout(restoreDebounce);
+      restoreDebounce = setTimeout(() => restore(), 800);
+    });
+    restoreObserver.observe(document.body, { childList: true, subtree: true });
+    setTimeout(() => { restoreObserver?.disconnect(); restoreObserver = null; }, 30000);
+  }
   const restored = new Set();
   async function restore() {
     if (!pageHL || !document.body) return;
@@ -1095,6 +1125,9 @@
       const r = findRange(h.raw || h.text);
       if (r) { pageHL.add(r); restored.add(h.id); }
     }
+    // Only watch when something is still unrestored after a scheduled pass.
+    if (items.some((h) => !restored.has(h.id))) armRestoreWatch();
+    else if (restoreObserver) { restoreObserver.disconnect(); restoreObserver = null; }
   }
   restore();
   setTimeout(restore, 1500);
@@ -1155,7 +1188,7 @@
   }
 
   function clearCards() {
-    hideTip();
+    cancelTip();
     for (const c of cards) c.port?.disconnect();
     cards.length = 0;
     for (const el of list.querySelectorAll('.card')) el.remove();
@@ -1171,7 +1204,7 @@
     // Our shadow root is closed, so for this window listener the path stops at the host; ask the root instead.
     if (host && t === host) t = root.activeElement || t;
     if (!(t instanceof Element)) return false;
-    if (t.closest('input,textarea,select,[contenteditable=""],[contenteditable="true"],[contenteditable="plaintext-only"],[role=textbox],[role=combobox],[role=searchbox]')) return true;
+    if (t.closest('input,textarea,select,[contenteditable=""],[contenteditable="true"],[contenteditable="plaintext-only"],[role=textbox],[role=combobox],[role=searchbox],.cm-editor,.monaco-editor,[data-slate-editor=true]')) return true;
     return !!document.activeElement?.isContentEditable;
   }
 
@@ -1195,9 +1228,9 @@
 
     const k = keyId(e);
     const hasSel = !!(overlaySelection() || pageSelection());
-    if (k === 'KeyS' && hasSel) { stop(); return command('save'); }
+    if (k === 'KeyS' && hasSel && (visible || !ui.keysRequirePanel)) { stop(); return command('save'); }
     const mode = KEY_TO_MODE[k];
-    if (mode && (hasSel || (mode === 'overview' && visible))) { stop(); return command(mode); }
+    if (mode && (hasSel || (mode === 'overview' && visible)) && (visible || !ui.keysRequirePanel)) { stop(); return command(mode); }
     // j/k/c/x/,/[/] only while the pointer is over the panel, so site shortcuts
     // (Gmail j/k, YouTube j/k, X/Twitter j/k) keep working with the overlay open.
     if (!visible || hasSel || !overPanel) return;

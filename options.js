@@ -4,11 +4,12 @@ const DEFAULTS = {
   maxContextChars: 120000, maxSectionTokens: 2048,
   language: 'Russian', autoSummary: true, profile: '', slackMode: 'bot', slackWebhook: '', slackToken: 'xoxb-12801302881525-12862729040725-B5oNgAv40Uar31fQeOFxtVC5', slackChannel: 'C0CRCNG261K',
   sendHighlights: true, sendOverlays: true, sendSnippets: true, threadReplies: true, prefetch: true, opacity: 0.8, width: 580, mainPt: 10, sidePt: 8,
-  theme: 'auto', dock: 'right'
+  theme: 'auto', dock: 'right', keysRequirePanel: false
 };
 const $ = (id) => document.getElementById(id);
 const FIELDS = Object.keys(DEFAULTS);
 let effectiveDefaults = { ...DEFAULTS };
+let hookTouched = false;
 
 function setOut(el, ok, text) { el.className = 'out ' + (ok ? 'ok' : 'bad'); el.textContent = text; }
 
@@ -54,7 +55,7 @@ function read() {
 async function save(outEl = $('saveOut')) {
   const s = read();
   const hookOk = /^https:\/\//.test(s.slackWebhook) || /^http:\/\/(localhost|127\.0\.0\.1)([:/]|$)/.test(s.slackWebhook);
-  if (s.slackMode === 'webhook' && s.slackWebhook && !hookOk) {
+  if (hookTouched && s.slackMode === 'webhook' && s.slackWebhook && !hookOk) {
     return setOut(outEl, false, 'Webhook URL должен начинаться с https:// (http — только для localhost)');
   }
   // Store only what differs from the defaults, so a rotated key in defaults.local.json still applies.
@@ -88,6 +89,7 @@ async function refreshQueue() {
 $('preset').addEventListener('change', () => { if ($('preset').value !== 'custom') $('baseUrl').value = $('preset').value; });
 $('baseUrl').addEventListener('input', syncPreset);
 $('slackMode').addEventListener('change', syncSlackBoxes);
+$('slackWebhook').addEventListener('input', () => { hookTouched = true; });
 $('save').addEventListener('click', () => save());
 $('saveOverlay').addEventListener('click', () => save($('saveOverlayOut')));
 
