@@ -1,4 +1,4 @@
-# Rox Lens (v0.9.0)
+# Rox Lens (v0.9.1)
 
 Chrome MV3 extension without a build step (`Load unpacked` ready): full-page & subpage semantic extraction (incl. Shadow DOM & boilerplate deduplication), 6-stream synthesis with KV-prefix prompt caching, optional dual-model (`fastModel`) routing & global scheduler, interactive Russian 3-block hover glossary with client auto-linker, BM25 middle-section full-bundle Q&A chat, zero-truncation Slack & IndexedDB Full Audit Log + offline KB search, and automatic Obsidian Knowledge Base sync with chat history.
 

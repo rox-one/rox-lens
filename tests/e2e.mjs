@@ -192,6 +192,9 @@ const server = http.createServer((req, res) => {
       else if (sys.includes('ТОЛЬКО раздел «Применение в проекте, Правила для агента и Памятка»')) replyText = PAGE_S2;
       else if (sys.includes('ТОЛЬКО раздел «Что нового и Контент-пакет (X, Telegram, Блог)»')) replyText = PAGE_S3;
       else if (sys.includes('ТОЛЬКО раздел «Глоссарий и Entities»')) replyText = PAGE_S4;
+      else if (body.includes('RENDER_RICH_MD_TEST')) {
+        replyText = '---\n- [x] Done task\n- [ ] Open task\n\n| Metric | Value |\n| --- | --- |\n| Latency | 12ms |\n\n```js\nconst ok = true;\n```';
+      }
       else if (sys.includes('Саммари') || body.includes('<daily_index>')) replyText = '### Главное за день\n==Изучены документы по SSE и CRDT.==';
 
       const slowChunkMs = body.includes('SLOW_STREAM_STOP_TOKEN') ? 60 : 12;
@@ -263,8 +266,8 @@ try {
     defaults.obsidianEnabled === true,
     `base=${defaults.baseUrl} w=${defaults.width} pt=${defaults.mainPt}/${defaults.sidePt} streams=${defaults.maxParallelStreams}`);
 
-  check('manifest 0.9.0 runs at document_end and includes unlimitedStorage, downloads and api.rox.one',
-    manifest.version === '0.9.0' && manifest.content_scripts?.[0]?.run_at === 'document_end' &&
+  check('manifest 0.9.1 runs at document_end and includes unlimitedStorage, downloads and api.rox.one',
+    manifest.version === '0.9.1' && manifest.content_scripts?.[0]?.run_at === 'document_end' &&
     manifest.permissions.includes('unlimitedStorage') &&
     manifest.permissions.includes('downloads') && manifest.host_permissions.includes('https://api.rox.one/*'),
     manifest.version);
@@ -1548,16 +1551,79 @@ try {
   check('v0.9.0 Stop button aborts streaming cleanly, marks .is-done & drains active scheduler',
     stopBtnReady && stoppedCleanly && schedStats.active === 0, JSON.stringify({ stopBtnReady, stoppedCleanly, schedStats }));
 
-  // H7: Options Knowledge Base Search UI
+  // H7: Options Knowledge Base Search UI + snippet check
   const optKb = await ctx.newPage();
   await optKb.goto(`chrome-extension://${extId}/options.html`);
   await optKb.fill('#kbSearchInput', 'UNIQUE_KB9_TOKEN');
   await optKb.click('#kbSearchBtn');
-  const kbUiOk = await waitFor(async () => /KB9 Article/.test(await optKb.evaluate(() => document.getElementById('kbResults')?.textContent || '')), 4000);
+  const kbUiOk = await waitFor(async () => {
+    const txt = await optKb.evaluate(() => document.getElementById('kbResults')?.textContent || '');
+    return /KB9 Article/.test(txt) && /UNIQUE_KB9_TOKEN/.test(txt);
+  }, 4000);
   const statsText = await optKb.evaluate(() => document.getElementById('storageStats')?.textContent || '');
   await optKb.close();
-  check('v0.9.0 options KB search finds saved UNIQUE_KB9_TOKEN entry and displays storage stats',
+  check('v0.9.0 options KB search finds saved UNIQUE_KB9_TOKEN entry with snippet preview and displays storage stats',
     kbUiOk && /страниц:\s*\d+/.test(statsText), statsText);
+
+  // H8: v0.9.1 hardening & polish checks (glossary dedup, Obsidian hyphen boundary, rich <hr>/table/tasklist/code copy, Escape legend->panel, SPA abort)
+  const v091Sw = await sw.evaluate(() => {
+    const dupGloss = RoxLensShared.parseGlossaryAndEntities(JSON.stringify({
+      glossary: [
+        { term: 'SSE', kind: 'abbr', what: 'Short def' },
+        { term: 'sse', kind: 'abbr', what: 'Server-Sent Events — потоковый протокол', whyNeed: 'Для токенов', whyImportant: 'Быстрее' }
+      ],
+      entities: []
+    }));
+    const obsText = RoxLensObsidian.buildObsidianNote({
+      url: 'http://hyp.test/', title: 'Hyphen Test', domain: 'hyp.test', date: '2026-12-14',
+      sections: ['Использует non-SSE-slug и отдельный SSE.', '', '', ''],
+      glossary: [{ term: 'SSE', kind: 'abbr', what: 'Stream', whyNeed: 'RT', whyImportant: 'Latency' }],
+      entities: [], urls: [], subpages: [], rawPageMd: 'raw'
+    });
+    return {
+      dedupCount: dupGloss.glossary.length,
+      keptRicher: dupGloss.glossary[0]?.whyNeed === 'Для токенов',
+      safeHyphen: obsText.includes('non-SSE-slug') && !obsText.includes('non-SSE^[') && /отдельный SSE\^\[/.test(obsText)
+    };
+  });
+  check('v0.9.1 SW: deduplicates case-insensitive glossary keeping richer entry & respects hyphen boundaries in Obsidian footnotes',
+    v091Sw.dedupCount === 1 && v091Sw.keptRicher && v091Sw.safeHyphen, JSON.stringify(v091Sw));
+
+  // Rich Markdown (<hr>, GFM table, task checkboxes, .rx-code-copy) via real ask flow + Escape hierarchy (legend -> panel)
+  const legendBtn2 = await center('.hbtn-txt[data-act=legend]');
+  await page.mouse.click(legendBtn2.x, legendBtn2.y);
+  const legOpened = await waitFor(() => shadow(`r.querySelector('.legend-pop').classList.contains('on')`), 2000);
+  await page.keyboard.press('Escape');
+  const legClosedPanelOpen = await waitFor(() => shadow(`!r.querySelector('.legend-pop').classList.contains('on') && r.querySelector('.panel').classList.contains('on')`), 2000);
+
+  await isolated(`(r.querySelector('.ask textarea').focus(), true)`);
+  await page.keyboard.type('RENDER_RICH_MD_TEST');
+  await page.keyboard.press('Enter');
+  await waitFor(newestDone, 8000);
+  const richMd = await shadow(`(() => {
+    const b = r.querySelector('.card .body');
+    return {
+      hr: b.querySelectorAll('hr').length,
+      table: b.querySelectorAll('table th').length === 2 && b.querySelectorAll('table td').length === 2,
+      checked: b.querySelectorAll('input[type="checkbox"]:checked').length === 1,
+      unchecked: b.querySelectorAll('input[type="checkbox"]:not(:checked)').length === 1,
+      codeCopy: b.querySelectorAll('.rx-code-copy').length >= 1
+    };
+  })()`);
+  check('v0.9.1 UI: Escape closes legend before hiding panel, and md() renders <hr>, GFM table, checkboxes & code copy',
+    legOpened && legClosedPanelOpen && richMd.hr >= 1 && richMd.table && richMd.checked && richMd.unchecked && richMd.codeCopy,
+    JSON.stringify({ legOpened, legClosedPanelOpen, ...richMd }));
+
+  // SPA route change aborts in-flight auto-summary card cleanly
+  await page.goto(`${BASE}/slow-stream`);
+  const inFlightReady = await waitFor(() => shadow(`(() => { const c = r?.querySelector('.card'); return c && !c.classList.contains('is-done'); })()`), 5000);
+  await page.evaluate(() => {
+    history.pushState({}, '', '/spa/aborted-next');
+    document.body.innerHTML = '<main><p>New short view after SPA route change</p></main>';
+  });
+  const spaAborted = await waitFor(() => shadow(`(() => { const c = r?.querySelector('.card'); return c && c.classList.contains('is-done') && /остановлено|отменено/.test(c.querySelector('.status')?.textContent || ''); })()`), 4000);
+  check('v0.9.1 SPA: pushState navigation aborts in-flight auto-summary stream cleanly',
+    inFlightReady && spaAborted, JSON.stringify({ inFlightReady, spaAborted }));
 } finally {
   console.log(results.join('\n'));
   console.log(`hooks=${hooks.length} llmCalls=${llmCalls.length} obsidianWrites=${obsidianWrites.length} auditPosts=${auditPosts.length}`);
