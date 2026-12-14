@@ -117,7 +117,7 @@ function read() {
   s.maxContextChars = Math.min(500000, Math.max(4000, Number(s.maxContextChars) || DEFAULTS.maxContextChars));
   s.summaryContextChars = Math.min(400000, Math.max(8000, Number(s.summaryContextChars) || DEFAULTS.summaryContextChars));
   s.maxSubpages = Math.min(60, Math.max(0, Number(s.maxSubpages ?? DEFAULTS.maxSubpages)));
-  s.maxParallelStreams = Math.min(8, Math.max(1, Number(s.maxParallelStreams) || DEFAULTS.maxParallelStreams));
+  s.maxParallelStreams = Math.min(12, Math.max(1, Number(s.maxParallelStreams) || DEFAULTS.maxParallelStreams));
   s.auditRetentionDays = Math.min(3650, Math.max(1, Number(s.auditRetentionDays) || DEFAULTS.auditRetentionDays || 90));
   if (!['auto', 'dark', 'light'].includes(s.theme)) s.theme = DEFAULTS.theme;
   if (!['left', 'right'].includes(s.dock)) s.dock = DEFAULTS.dock;

@@ -94,6 +94,16 @@ function buildMessages(s, req, sectionIndex) {
   const sumMax = Math.min(max, Math.max(8000, Number(s.summaryContextChars) || DEFAULTS.summaryContextChars));
   const parts = [`Страница: ${req.page?.title || ''}`, `URL: ${req.page?.url || ''}`];
 
+  if (req.mode === 'page' || req.mode === 'ask' || req.mode === 'overview') {
+    const kind = req.pageKind || S.detectPageKind?.(req.page?.url, req.page?.title, req.bundle?.mainPage?.markdown || req.selection || '');
+    const lens = kind && S.PAGE_LENS_DIRECTIVES?.[kind];
+    if (lens) parts.push(`<page_lens>\n${lens}\n</page_lens>`);
+    if (req.relatedKnowledge?.length && S.formatRelatedKnowledge) {
+      const rel = S.formatRelatedKnowledge(req.relatedKnowledge);
+      if (rel) parts.push(rel);
+    }
+  }
+
   if (req.mode === 'adopt' || req.mode === 'page') {
     parts.push(`<reader_profile>\n${(s.profile || '').trim() || '(не заполнен)'}\n</reader_profile>`);
   }
@@ -204,17 +214,27 @@ async function readWithIdleTimeout(reader, signal, timeoutMs = SSE_CHUNK_IDLE_MS
   }
 }
 
+let lastActiveTabId = null;
+chrome.tabs?.onActivated?.addListener((info) => { lastActiveTabId = info?.tabId ?? null; });
+
 const llmScheduler = (() => {
   const queue = [];
   let active = 0;
+  let peakActive = 0;
   let globalLimit = DEFAULTS.maxParallelStreams || 6;
-  let penaltyUntil = 0;
+  let aimdLimit = null;
+  let successStreak = 0;
   let cooldownUntil = 0;
   let cooldownTimer = null;
 
   const effectiveLimit = () => {
-    const base = Math.max(1, Math.min(8, globalLimit));
-    return Date.now() < penaltyUntil ? Math.max(1, base - 1) : base;
+    const base = Math.max(1, Math.min(12, globalLimit));
+    return aimdLimit !== null ? Math.max(1, Math.min(base, aimdLimit)) : base;
+  };
+
+  const effPriority = (entry) => {
+    if (entry.tabId == null || lastActiveTabId == null) return entry.priority;
+    return entry.priority + (entry.tabId === lastActiveTabId ? -0.5 : 0.5);
   };
 
   const pump = () => {
@@ -224,14 +244,13 @@ const llmScheduler = (() => {
       cooldownTimer = setTimeout(() => { cooldownTimer = null; pump(); }, Math.max(50, cooldownUntil - now));
       return;
     }
-    // Drop already-aborted tasks immediately without counting against concurrency.
     for (let k = queue.length - 1; k >= 0; k--) {
       if (queue[k].signal?.aborted) {
         const [dead] = queue.splice(k, 1);
         dead.reject(new DOMException('Aborted', 'AbortError'));
       }
     }
-    queue.sort((a, b) => (a.priority - b.priority) || (a.seq - b.seq));
+    queue.sort((a, b) => (effPriority(a) - effPriority(b)) || (a.seq - b.seq));
     while (active < effectiveLimit() && queue.length) {
       const task = queue.shift();
       if (task.signal?.aborted) {
@@ -239,6 +258,7 @@ const llmScheduler = (() => {
         continue;
       }
       active++;
+      if (active > peakActive) peakActive = active;
       Promise.resolve()
         .then(() => task.fn())
         .then(task.resolve, task.reject)
@@ -251,11 +271,11 @@ const llmScheduler = (() => {
 
   let seqCounter = 0;
   return {
-    schedule(fn, { priority = 1, maxConc = 6, signal } = {}) {
+    schedule(fn, { priority = 1, maxConc = 6, tabId = null, signal } = {}) {
       if (signal?.aborted) return Promise.reject(new DOMException('Aborted', 'AbortError'));
-      if (Number.isFinite(Number(maxConc))) globalLimit = Math.max(1, Math.min(8, Number(maxConc)));
+      if (Number.isFinite(Number(maxConc))) globalLimit = Math.max(1, Math.min(12, Number(maxConc)));
       return new Promise((resolve, reject) => {
-        const entry = { fn, priority, seq: ++seqCounter, signal, resolve, reject };
+        const entry = { fn, priority, tabId, seq: ++seqCounter, signal, resolve, reject };
         if (signal) {
           signal.addEventListener('abort', () => {
             const idx = queue.indexOf(entry);
@@ -271,17 +291,34 @@ const llmScheduler = (() => {
     },
     noteRateLimit(waitSec = 2) {
       const ms = Math.min(10000, Math.max(500, Number(waitSec) * 1000 || 2000));
+      const base = Math.max(1, Math.min(12, globalLimit));
+      const current = aimdLimit !== null ? aimdLimit : base;
+      aimdLimit = Math.max(1, Math.floor(current / 2));
+      successStreak = 0;
       cooldownUntil = Math.max(cooldownUntil, Date.now() + Math.min(2500, ms));
-      penaltyUntil = Math.max(penaltyUntil, Date.now() + 30000);
     },
-    stats() { return { active, queued: queue.length, effectiveLimit: effectiveLimit() }; }
+    noteSuccess() {
+      const base = Math.max(1, Math.min(12, globalLimit));
+      if (aimdLimit === null || aimdLimit >= base) { aimdLimit = null; successStreak = 0; return; }
+      successStreak++;
+      if (successStreak >= 2) {
+        successStreak = 0;
+        aimdLimit = Math.min(base, aimdLimit + 1);
+        if (aimdLimit >= base) aimdLimit = null;
+      }
+    },
+    resetPeak() { peakActive = active; },
+    stats() { return { active, queued: queue.length, effectiveLimit: effectiveLimit(), peakActive }; }
   };
 })();
+
+const TRANSIENT_LLM_STATUSES = new Set([502, 503, 504]);
 
 async function streamChat(s, messages, onDelta, signal, attempt = 0, meta = {}, onThink = null) {
   if (!s.apiKey && !isLocalBaseUrl(s.baseUrl)) {
     throw new Error('No API key. Open Rox Lens options (press , in the overlay).');
   }
+  const tStart = Date.now();
   const modelName = meta.model || s.model;
   const res = await fetch(`${s.baseUrl.replace(/\/+$/, '')}/chat/completions`, {
     method: 'POST',
@@ -301,6 +338,11 @@ async function streamChat(s, messages, onDelta, signal, attempt = 0, meta = {}, 
     await sleep(wait * 1000, signal);
     return streamChat(s, messages, onDelta, signal, attempt + 1, meta, onThink);
   }
+  if (TRANSIENT_LLM_STATUSES.has(res.status) && attempt < 2) {
+    const waitMs = (attempt === 0 ? 450 : 1100) + Math.floor(Math.random() * 200);
+    await sleep(waitMs, signal);
+    return streamChat(s, messages, onDelta, signal, attempt + 1, meta, onThink);
+  }
   if (!res.ok) {
     const body = (await res.text()).slice(0, 300);
     throw new Error(`LLM ${res.status}: ${body}`);
@@ -311,6 +353,7 @@ async function streamChat(s, messages, onDelta, signal, attempt = 0, meta = {}, 
   let raw = '';
   let rawThinkLen = 0;
   meta.complete = false;
+  meta.firstTokenMs = null;
   const handle = (line) => {
     line = line.trim();
     if (!line.startsWith('data:')) return;
@@ -321,10 +364,12 @@ async function streamChat(s, messages, onDelta, signal, attempt = 0, meta = {}, 
     if (j.error) throw new Error(`LLM: ${j.error.message || JSON.stringify(j.error).slice(0, 200)}`);
     const c = j.choices?.[0];
     if (c?.delta?.reasoning_content) {
+      if (meta.firstTokenMs === null) meta.firstTokenMs = Date.now() - tStart;
       rawThinkLen += c.delta.reasoning_content.length;
       onThink?.(rawThinkLen);
     }
     if (c?.delta?.content) {
+      if (meta.firstTokenMs === null) meta.firstTokenMs = Date.now() - tStart;
       raw += c.delta.content;
       if (/<think>/.test(raw) && !/<\/think>/.test(raw)) {
         onThink?.(raw.length);
@@ -359,7 +404,7 @@ const sha = async (t) => [...new Uint8Array(await crypto.subtle.digest('SHA-256'
 
 async function cacheKey(s, req) {
   const subCount = req.bundle?.subpages?.length || 0;
-  let src = `v6|${s.model}|${s.fastModel || ''}|${s.language}|${s.temperature}|${s.maxSectionTokens}|${s.maxContextChars}|${s.baseUrl}|${req.mode}|${(req.mode === 'adopt' || req.mode === 'page') ? s.profile : ''}|${req.selection}`;
+  let src = `v7|${s.model}|${s.fastModel || ''}|${s.language}|${s.temperature}|${s.maxSectionTokens}|${s.maxContextChars}|${s.baseUrl}|${req.mode}|${req.pageKind || ''}|${(req.mode === 'adopt' || req.mode === 'page') ? s.profile : ''}|${req.selection}`;
   if (req.mode !== 'ask') src += `|${await sha(`${req.selection}\n${req.context || ''}\n${subCount}`)}`;
   if (req.mode === 'page') src += `|${req.page?.url || ''}|sub:${subCount}`;
   if (req.mode === 'ask') {
@@ -380,8 +425,19 @@ function startJob(s, req, key) {
   const titles = MODES[req.mode].sections.map(([t]) => t);
   const allIndices = titles.map((_, i) => i);
   const subset = Array.isArray(req.subset) ? req.subset.filter((i) => Number.isInteger(i) && i >= 0 && i < titles.length) : allIndices;
-  const maxConc = Math.max(1, Math.min(8, Number(s.maxParallelStreams) || DEFAULTS.maxParallelStreams || 6));
-  const priority = req.mode === 'ask' || req.fresh ? 0 : (req.speculative ? 2 : 1);
+  const maxConc = Math.max(1, Math.min(12, Number(s.maxParallelStreams) || DEFAULTS.maxParallelStreams || 6));
+  const sectionPriority = (i) => {
+    if (req.speculative) return 4;
+    if (req.mode === 'ask' || (req.fresh && subset.length < titles.length)) return 0;
+    if (req.mode === 'page') {
+      if (i === 0 || i === 4) return 1;
+      if (i === 1 || i === 2) return 2;
+      return 3;
+    }
+    return 2;
+  };
+  const jobStartedAt = Date.now();
+  llmScheduler.resetPeak();
 
   const job = {
     titles,
@@ -399,7 +455,7 @@ function startJob(s, req, key) {
     ctrl: new AbortController(),
     wantComplete: req.fresh ? (subset.length ? [...subset] : [...allIndices]) : [...allIndices]
   };
-  const metas = titles.map((_, i) => ({ model: pickModel(s, req, i) }));
+  const metas = titles.map((_, i) => ({ model: pickModel(s, req, i), firstTokenMs: null }));
   const emit = (m) => { for (const l of job.listeners) l(m); };
   const last = titles.map(() => 0);
   const lastThink = titles.map(() => 0);
@@ -411,12 +467,18 @@ function startJob(s, req, key) {
   const checkDone = () => {
     if (doneFired || !job.wantComplete.every((i) => job.started[i] && job.settled[i])) return;
     doneFired = true;
+    const ttfts = metas.map((m) => m.firstTokenMs).filter((v) => typeof v === 'number');
+    const metrics = {
+      ttftMs: ttfts.length ? Math.min(...ttfts) : null,
+      totalMs: Date.now() - jobStartedAt,
+      peakActive: llmScheduler.stats().peakActive
+    };
     (async () => {
       if (job.sections.every(Boolean) && metas.every((m) => m.complete)) {
         await chrome.storage.session.set({ [key]: [...job.sections] }).catch(() => {});
       }
     })()
-      .then(() => resolveDone({ sections: [...job.sections], errors: [...job.errors] }))
+      .then(() => resolveDone({ sections: [...job.sections], errors: [...job.errors], metrics }))
       .finally(() => { if (jobs.get(key) === job) jobs.delete(key); });
   };
 
@@ -429,8 +491,9 @@ function startJob(s, req, key) {
     }, job.ctrl.signal, 0, metas[i], (chars) => {
       const now = Date.now();
       if (now - lastThink[i] > 220) { lastThink[i] = now; emit({ type: 'thinking', section: i, chars }); }
-    }), { priority, maxConc, signal: job.ctrl.signal })
+    }), { priority: sectionPriority(i), maxConc, tabId: req.tabId ?? null, signal: job.ctrl.signal })
       .then((raw) => {
+        llmScheduler.noteSuccess();
         const text = cleanSection(raw, titles[i]);
         job.partial[i] = text;
         job.finished[i] = true;
@@ -539,21 +602,35 @@ chrome.runtime.onConnect.addListener((port) => {
     pingTimer = setInterval(() => send({ type: 'ping', at: Date.now() }), 15000);
     try {
       const s = await getSettings();
-      const key = await cacheKey(s, req);
+      const tabId = port.sender?.tab?.id ?? null;
+      const docText = req.bundle?.mainPage?.markdown || req.selection || '';
+      const pageKind = (req.mode === 'page' || req.mode === 'ask' || req.mode === 'overview')
+        ? S.detectPageKind?.(req.page?.url, req.page?.title, docText) || 'article'
+        : null;
+      let relatedKnowledge = [];
+      if ((req.mode === 'page' || req.mode === 'ask') && req.page?.url) {
+        const seed = `${req.page?.title || ''} ${req.mode === 'ask' ? req.selection : ''} ${docText.slice(0, 2500)}`;
+        relatedKnowledge = await Promise.race([
+          IDB.findRelatedKnowledge(req.page.url, seed, 4).catch(() => []),
+          new Promise((resolve) => setTimeout(() => resolve([]), 150))
+        ]);
+      }
+      const enrichedReq = { ...req, tabId, pageKind, relatedKnowledge };
+      const key = await cacheKey(s, enrichedReq);
       let result = null;
       let cached = false;
-      const fresh = req.fresh === true;
+      const fresh = enrichedReq.fresh === true;
       const hit = fresh ? null : (await chrome.storage.session.get(key))[key];
       if (hit) {
-        result = { sections: hit, errors: [] };
+        result = { sections: hit, errors: [], metrics: null };
         cached = true;
       } else {
         let job = null;
         if (!fresh) job = jobs.get(key);
         if (job) job.ensure(job.titles.map((_, i) => i));
-        else job = startJob(s, req, key);
+        else job = startJob(s, enrichedReq, key);
         cached = !!job.speculative;
-        send({ type: 'start', titles });
+        send({ type: 'start', titles, pageKind, relatedCount: relatedKnowledge.length });
         job.partial.forEach((p, i) => { if (p) send({ type: job.finished[i] ? 'section' : 'delta', section: i, text: p }); });
         job.listeners.add(send);
         job.owners += 1;
@@ -569,7 +646,7 @@ chrome.runtime.onConnect.addListener((port) => {
         if (closed) return;
       }
 
-      const { sections, errors } = result;
+      const { sections, errors, metrics } = result;
       if (!sections.some(Boolean)) {
         send({ type: 'error', message: errors.find(Boolean) || 'Generation failed.' });
         return;
@@ -580,7 +657,11 @@ chrome.runtime.onConnect.addListener((port) => {
         ? S.mergeEntities(req.bundle?.entities || [], parsedG.entities || [])
         : [];
 
-      send({ type: 'done', titles, sections, errors, text, cached, glossary: parsedG.glossary, entities: mergedEntities });
+      send({
+        type: 'done', titles, sections, errors, text, cached,
+        glossary: parsedG.glossary, entities: mergedEntities,
+        pageKind, relatedCount: relatedKnowledge.length, metrics: metrics || null
+      });
 
       const isSubsetRetry = Array.isArray(req.subset) && req.subset.length > 0 && req.subset.length < titles.length;
 

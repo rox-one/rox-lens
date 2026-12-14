@@ -43,6 +43,7 @@ const PAGE_S4 = '```json\n' + JSON.stringify({
 }, null, 2) + '\n```';
 
 let failScope = '';
+let transient503Left = 0;
 
 const server = http.createServer((req, res) => {
   const chunks = [];
@@ -175,6 +176,11 @@ const server = http.createServer((req, res) => {
         </script>
       </body></html>`);
     }
+    if (u.pathname === '/related-test') {
+      const para = '<p>Deep technical analysis of CRDT state synchronization, SSE event streaming, and Raft leader election edge cases in local-first web apps. </p>';
+      res.setHeader('Content-Type', 'text/html');
+      return res.end(`<html><head><title>CRDT & SSE Edge Cases</title></head><body><main><h1>CRDT & SSE Architecture</h1>${para.repeat(12)}</main></body></html>`);
+    }
     if (u.pathname === '/fail') {
       failScope = u.searchParams.has('off') ? '' : (u.searchParams.get('scope') || '');
       return res.end('ok');
@@ -184,6 +190,12 @@ const server = http.createServer((req, res) => {
       llmCalls.push(parsed);
       activeLlm++;
       if (activeLlm > peakLlm) peakLlm = activeLlm;
+      if (transient503Left > 0 && body.includes('TRANSIENT_503_ONCE')) {
+        transient503Left--;
+        activeLlm--;
+        res.statusCode = 503;
+        return res.end('upstream overloaded');
+      }
       if (failScope && body.includes(failScope)) { activeLlm--; res.statusCode = 500; return res.end('scoped failure'); }
       const sys = (parsed.messages?.[2]?.content || '') + '\n' + (parsed.messages?.[0]?.content || '');
       let replyText = ANSWER;
@@ -235,6 +247,10 @@ const server = http.createServer((req, res) => {
       res.setHeader('Content-Type', 'application/json');
       return res.end(JSON.stringify({ ok: true, files: payload.files }));
     }
+    if (u.pathname === '/transient503') {
+      transient503Left = Number(u.searchParams.get('n') || 1);
+      return res.end('ok');
+    }
     res.statusCode = 404;
     res.end();
   });
@@ -266,8 +282,8 @@ try {
     defaults.obsidianEnabled === true,
     `base=${defaults.baseUrl} w=${defaults.width} pt=${defaults.mainPt}/${defaults.sidePt} streams=${defaults.maxParallelStreams}`);
 
-  check('manifest 0.9.1 runs at document_end and includes unlimitedStorage, downloads and api.rox.one',
-    manifest.version === '0.9.1' && manifest.content_scripts?.[0]?.run_at === 'document_end' &&
+  check('manifest 0.10.0 runs at document_end and includes unlimitedStorage, downloads and api.rox.one',
+    manifest.version === '0.10.0' && manifest.content_scripts?.[0]?.run_at === 'document_end' &&
     manifest.permissions.includes('unlimitedStorage') &&
     manifest.permissions.includes('downloads') && manifest.host_permissions.includes('https://api.rox.one/*'),
     manifest.version);
@@ -1624,6 +1640,119 @@ try {
   const spaAborted = await waitFor(() => shadow(`(() => { const c = r?.querySelector('.card'); return c && c.classList.contains('is-done') && /остановлено|отменено/.test(c.querySelector('.status')?.textContent || ''); })()`), 4000);
   check('v0.9.1 SPA: pushState navigation aborts in-flight auto-summary stream cleanly',
     inFlightReady && spaAborted, JSON.stringify({ inFlightReady, spaAborted }));
+
+  // ---- NEW v0.10.0 CONCURRENCY & INSIGHTFULNESS CHECKS ----
+  await fetch(`${BASE}/transient503?n=1`);
+  const v0100Sw = await sw.evaluate(async (base) => {
+    const s = await getSettings();
+    const kinds = {
+      repo: RoxLensShared.detectPageKind('https://github.com/org/proj', 'README', '```js\ncode\n```'),
+      docs: RoxLensShared.detectPageKind('https://example.com/docs/api', 'API Guide', 'Endpoints'),
+      paper: RoxLensShared.detectPageKind('https://arxiv.org/abs/2501.00001', 'Paper', 'Abstract ... Experiments ... References'),
+      discussion: RoxLensShared.detectPageKind('https://news.ycombinator.com/item?id=1', 'HN thread', 'comments'),
+      article: RoxLensShared.detectPageKind('https://blog.example.com/post', 'Essay', 'Thoughts on design')
+    };
+
+    const m0 = buildMessages(s, {
+      mode: 'page', pageKind: 'repo',
+      relatedKnowledge: [{ title: 'Past CRDT Note', url: 'http://past.test/crdt', domain: 'past.test', sharedTerms: ['crdt'], tldr: 'Past CRDT summary' }],
+      selection: 'repo text', page: { title: 'MyRepo', url: 'https://github.com/org/myrepo' }
+    }, 0);
+    const m4 = buildMessages(s, {
+      mode: 'page', pageKind: 'repo',
+      relatedKnowledge: [{ title: 'Past CRDT Note', url: 'http://past.test/crdt', domain: 'past.test', sharedTerms: ['crdt'], tldr: 'Past CRDT summary' }],
+      selection: 'repo text', page: { title: 'MyRepo', url: 'https://github.com/org/myrepo' }
+    }, 4);
+
+    // Scheduler priority check (maxConc = 1): while blocker holds active slot, priority 0 jumps ahead of priority 4
+    const order2 = [];
+    let rel2;
+    const g2 = new Promise((r) => { rel2 = r; });
+    const tBlock = llmScheduler.schedule(async () => { await g2; order2.push('block'); }, { priority: 2, maxConc: 1 });
+    const tLow = llmScheduler.schedule(async () => { order2.push('low4'); }, { priority: 4, maxConc: 1 });
+    const tHigh = llmScheduler.schedule(async () => { order2.push('high0'); }, { priority: 0, maxConc: 1 });
+    rel2();
+    await Promise.all([tBlock, tLow, tHigh]);
+
+    // AIMD 429 halve + noteSuccess recovery
+    await llmScheduler.schedule(async () => 'ok', { priority: 1, maxConc: 12 });
+    llmScheduler.noteRateLimit(1);
+    const halvedLimit = llmScheduler.stats().effectiveLimit;
+    llmScheduler.noteSuccess();
+    llmScheduler.noteSuccess();
+    const recoveredLimit = llmScheduler.stats().effectiveLimit;
+
+    // Transient 503 retry recovery
+    const sRetry = { ...s, baseUrl: `${base}/v1`, apiKey: 'test', model: 'm', temperature: 0.4, maxSectionTokens: 128 };
+    const retryText = await streamChat(sRetry, [{ role: 'user', content: 'TRANSIENT_503_ONCE ping' }], () => {});
+
+    // Related knowledge lookup in IDB
+    const relHits = await RoxLensIDB.findRelatedKnowledge('http://new.test/crdt', 'CRDT SSE convergence telemetry', 4);
+
+    return {
+      kinds,
+      kvSame: m0[0].content === m4[0].content && m0[1].content === m4[1].content,
+      hasLens: m0[1].content.includes('<page_lens>') && m0[1].content.includes('репозиторий'),
+      hasRel: m0[1].content.includes('<related_knowledge>') && m0[1].content.includes('Past CRDT Note'),
+      insightPrompt: /Вердикт и фильтр хайпа/.test(m0[2].content) && /Слепые зоны/.test(m0[2].content),
+      prioOrder: order2,
+      halvedLimit,
+      recoveredLimit,
+      retryOk: retryText.includes('Caching keeps'),
+      relFound: relHits.length >= 1 && relHits.some((x) => /KB9 Article|Docs Intro/.test(x.title))
+    };
+  }, BASE);
+  check('v0.10.0 SW: pageKind lenses + KV prefix, AIMD priority scheduler, 503 retry recovery & IDB findRelatedKnowledge',
+    v0100Sw.kinds.repo === 'repo' && v0100Sw.kinds.docs === 'docs' && v0100Sw.kinds.paper === 'paper' &&
+    v0100Sw.kinds.discussion === 'discussion' && v0100Sw.kinds.article === 'article' &&
+    v0100Sw.kvSame && v0100Sw.hasLens && v0100Sw.hasRel && v0100Sw.insightPrompt &&
+    v0100Sw.prioOrder.join(',') === 'block,high0,low4' &&
+    v0100Sw.halvedLimit === 6 && v0100Sw.recoveredLimit === 7 &&
+    v0100Sw.retryOk && v0100Sw.relFound,
+    JSON.stringify(v0100Sw));
+
+  // E2E /related-test: verifies live <related_knowledge> badge, pageKind badge, TTFT telemetry & 5 analytical chips
+  await sw.evaluate(async (base) => {
+    const { settings } = await chrome.storage.local.get('settings');
+    await chrome.storage.local.set({ settings: { ...settings, baseUrl: `${base}/v1`, apiKey: 'test', model: 'm', obsidianEnabled: false, sendAutoSummaries: false }, overlayOpen: true });
+  }, BASE);
+  const callsRel = llmCalls.length;
+  await page.goto(`${BASE}/related-test`);
+  await waitFor(newestDone, 10000);
+  const relUi = await shadow(`(() => {
+    const c = r.querySelector('.card');
+    return {
+      kindBadge: c?.querySelector('.rx-kind-badge')?.textContent || '',
+      relBadge: c?.querySelector('.rx-rel-badge')?.textContent || '',
+      statusTitle: c?.querySelector('.status')?.title || '',
+      chipCount: r.querySelectorAll('.ask-chip').length
+    };
+  })()`);
+  const relPromptHasKnowledge = llmCalls.slice(callsRel).some((c) => c.messages?.[1]?.content?.includes('<related_knowledge>'));
+  check('v0.10.0 UI & Cross-Knowledge: renders pageKind badge, 🔗 related badge, TTFT telemetry tooltip & 5 analytical chips',
+    relUi.kindBadge === 'Article' && /🔗 \d+ связ\./.test(relUi.relBadge) &&
+    /TTFT:/.test(relUi.statusTitle) && relUi.chipCount === 5 && relPromptHasKnowledge,
+    JSON.stringify({ ...relUi, relPromptHasKnowledge }));
+
+  // Cache-first crawlSubpages avoids fetch calls when cached
+  await page.goto(`${BASE}/docs/intro`);
+  const cacheFirstOk = await shadow(`(async () => {
+    const origFetch = window.fetch;
+    let fetches = 0;
+    window.fetch = (...a) => { fetches++; return origFetch(...a); };
+    try {
+      const res = await RoxLensExtractor.crawlSubpages(document, location.href, {
+        maxSubpages: 10,
+        concurrency: 8,
+        getCached: async (urls) => Object.fromEntries(urls.map((u) => [u, { url: u, title: 'Cached', markdown: 'Cached body content '.repeat(12) }]))
+      });
+      return { count: res.length, fetches };
+    } finally {
+      window.fetch = origFetch;
+    }
+  })()`);
+  check('v0.10.0 extractor: cache-first crawlSubpages hydrates cached subpages with zero fetch calls',
+    cacheFirstOk.count === 2 && cacheFirstOk.fetches === 0, JSON.stringify(cacheFirstOk));
 } finally {
   console.log(results.join('\n'));
   console.log(`hooks=${hooks.length} llmCalls=${llmCalls.length} obsidianWrites=${obsidianWrites.length} auditPosts=${auditPosts.length}`);
