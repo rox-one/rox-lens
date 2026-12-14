@@ -280,9 +280,11 @@
         updateSubpagesBadges(0, true, links.length);
         const partialByUrl = new Map();
 
+        let lastSnapAt = 0;
+        let snapTimer = 0;
         const subpages = await EXT.crawlSubpages(document, targetUrl, {
           maxSubpages: ui.maxSubpages || 20,
-          concurrency: 6,
+          concurrency: 8,
           perPageTimeoutMs: 1800,
           signal: sig,
           getCached: async (urls) => {
@@ -299,10 +301,24 @@
           onProgress: (done, total, item) => {
             if (sig.aborted || location.href !== targetUrl) return;
             if (item && item.url && item.markdown) partialByUrl.set(item.url, item);
-            applySubpagesSnapshot([...partialByUrl.values()], done < total, total);
             updateSubpagesBadges(done, done < total, total);
+            const flushSnap = () => {
+              snapTimer = 0;
+              lastSnapAt = performance.now();
+              if (!sig.aborted && location.href === targetUrl) {
+                applySubpagesSnapshot([...partialByUrl.values()], done < total, total);
+              }
+            };
+            const now = performance.now();
+            if (done >= total || lastSnapAt === 0 || now - lastSnapAt >= 140) {
+              if (snapTimer) { clearTimeout(snapTimer); snapTimer = 0; }
+              flushSnap();
+            } else if (!snapTimer) {
+              snapTimer = setTimeout(flushSnap, Math.max(20, 140 - (now - lastSnapAt)));
+            }
           }
         });
+        if (snapTimer) { clearTimeout(snapTimer); snapTimer = 0; }
         if (sig.aborted || location.href !== targetUrl) return currentPageBundle;
         bundleCrawledUrl = targetUrl;
         applySubpagesSnapshot(subpages, false, links.length);
@@ -456,8 +472,10 @@
   .card{position:relative;background:rgba(var(--ink),.05);border:1px solid rgba(var(--ink),.08);border-radius:12px;padding:10px 14px;margin:6px 0;animation:in .18s ease}
   @keyframes in{from{opacity:0;transform:translateY(-4px)}to{opacity:1;transform:none}}
   .rx-card-header{position:relative;z-index:30;pointer-events:auto}
-  .meta{display:flex;justify-content:space-between;align-items:center;gap:8px;min-height:24px;margin-bottom:2px;font-size:12px;color:var(--muted);text-transform:uppercase;letter-spacing:.04em}
+  .meta{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:6px;min-height:24px;margin-bottom:2px;font-size:12px;color:var(--muted);text-transform:uppercase;letter-spacing:.04em}
   .meta b{color:var(--strong);font-weight:500;background:var(--acc-soft);padding:2px 8px;border-radius:999px;white-space:nowrap}
+  .rx-rel-badge,.rx-kind-badge{display:none;align-items:center;padding:1px 7px;border-radius:999px;font-size:10.5px;font-weight:500;text-transform:none;letter-spacing:0;background:rgba(148,92,214,.18);color:var(--strong);white-space:nowrap}
+  .rx-kind-badge{background:rgba(var(--ink),.08);color:var(--muted)}
   .status{font-variant-numeric:tabular-nums;text-transform:none;margin-left:auto;display:inline-flex;align-items:center;gap:6px}
   .obs-badge{all:unset;cursor:pointer;padding:1px 6px;border-radius:999px;font-size:11px;border:1px solid rgba(var(--ink),.16);background:rgba(var(--ink),.06);color:var(--strong)}
   .obs-badge:hover{background:var(--acc-soft)}
@@ -647,10 +665,11 @@
   ].map(([act, label, title]) => `<button type="button" data-act="${act}" title="${title}" aria-label="${title}">${ICONS[act]}${label ? `<span>${label}</span>` : ''}</button>`).join('');
 
   const ASK_QUICK_PROMPTS = [
-    ['Суть 3 строками', 'Дай краткую суть всей страницы в 3 ключевых тезисах с фактами.'],
-    ['Что внедрить', 'Какие конкретные идеи, паттерны и шаги из этого материала стоит внедрить в первую очередь и как?'],
-    ['Подводные камни', 'Какие риски, ограничения, узкие места и trade-offs есть у описанного подхода?'],
-    ['План действий', 'Составь пошаговый практический чек-лист действий по итогам изучения этой страницы.']
+    ['Суть и вердикт', 'Дай суть в 3 тезисах, вердикт сигнал/шум и главное отличие от альтернатив.'],
+    ['Слепые зоны и риски', 'Какие допущения не доказаны, где этот подход ломается под нагрузкой и в чём главные trade-offs?'],
+    ['Альтернативы', 'Сравни описанный подход с 2–3 сильнейшими альтернативами: плюсы, минусы и критерии выбора.'],
+    ['План внедрения', 'Составь пошаговый план внедрения для моих проектов: действие → проверка эффекта → стоимость/риск.'],
+    ['Связь с моей базой', 'Как этот материал связан с ранее изученными страницами и что стоит закрепить в Obsidian?']
   ];
 
   function ensureUI() {
@@ -1365,7 +1384,7 @@
     const srcAttrs = range ? ' role="button" tabindex="0" title="Показать на странице"' : '';
     setHTML(el, `
       <div class="rx-card-header">
-        <div class="meta"><b>${esc(MODES[mode].label)}</b><span class="subpages-badge"></span><span class="status">думаю…</span></div>
+        <div class="meta"><b>${esc(MODES[mode].label)}</b><span class="rx-kind-badge"></span><span class="subpages-badge"></span><span class="rx-rel-badge" title="Связанные страницы из вашей базы знаний"></span><span class="status">думаю…</span></div>
         <div class="tools" role="toolbar" aria-label="Действия с карточкой">${TOOLS_HTML}</div>
         ${sourceText ? `<div class="src${mode === 'ask' ? ' q' : ''}"${srcAttrs}>${esc(sourceText)}</div>` : ''}
       </div>
@@ -2015,6 +2034,17 @@
     port.onMessage.addListener((m) => {
       if (m.type === 'start') {
         titles = m.titles;
+        const kindMap = { repo: 'Repo', docs: 'Docs', paper: 'Paper', discussion: 'Thread', article: 'Article' };
+        const kb = card.el.querySelector('.rx-kind-badge');
+        if (kb && m.pageKind && mode === 'page') {
+          kb.textContent = kindMap[m.pageKind] || m.pageKind;
+          kb.style.display = 'inline-flex';
+        }
+        const rb = card.el.querySelector('.rx-rel-badge');
+        if (rb && m.relatedCount > 0) {
+          rb.textContent = `🔗 ${m.relatedCount} связ.`;
+          rb.style.display = 'inline-flex';
+        }
         const sub = subsetIdx?.length ? subsetIdx.filter((i) => i < titles.length) : null;
         parts = titles.map((_, i) => (sub && !sub.includes(i) ? (prevSec?.parts?.[i] || '') : ''));
         finished = titles.map((_, i) => !!(sub && !sub.includes(i)));
@@ -2091,6 +2121,15 @@
         card.body.classList.remove('cursor');
         card.el.querySelector('.bar')?.remove();
         card.status.textContent = m.cached ? 'из кэша' : `${((performance.now() - t0) / 1000).toFixed(1)}s`;
+        if (m.metrics) {
+          const tipParts = [];
+          if (m.metrics.ttftMs != null) tipParts.push(`TTFT: ${m.metrics.ttftMs}ms`);
+          if (m.metrics.totalMs != null) tipParts.push(`Всего: ${(m.metrics.totalMs / 1000).toFixed(2)}s`);
+          if (m.metrics.peakActive) tipParts.push(`Пик потоков: ${m.metrics.peakActive}`);
+          if (m.pageKind) tipParts.push(`Линза: ${m.pageKind}`);
+          if (m.relatedCount) tipParts.push(`Связей из БД: ${m.relatedCount}`);
+          card.status.title = tipParts.join(' · ');
+        }
         card.done = true;
         card.el.classList.add('is-done');
         if (mode === 'page') streamProgressText = '';
@@ -2388,20 +2427,27 @@
 
   async function initPageFlow({ waitStable = true } = {}) {
     if (waitStable) await waitForDomStable(250, 1000);
-    const bundle = await ensureBundleReady(900);
+    await extractAndCacheMainPage();
     if (ui.autoSummary && autoDoneFor !== location.href && eligibleForSummary()) {
       if (document.visibilityState === 'visible') {
         autoDoneFor = location.href;
+        const crawlP = (ui.autoCrawlSubpages !== false && EXT.crawlSubpages && bundleCrawledUrl !== location.href)
+          ? refreshPageBundle({ crawl: true })
+          : null;
         try {
           const [savedRes, curHash] = await Promise.all([
             chrome.runtime.sendMessage({ type: 'getPageSummary', url: location.href }).catch(() => null),
-            shaShort(bundle?.mainPage?.markdown || '')
+            shaShort(currentPageBundle?.mainPage?.markdown || '')
           ]);
           if (savedRes?.summary && savedRes.summary.contentHash === curHash && savedRes.summary.sections?.some(Boolean)) {
-            hydrateFromSavedSummary(savedRes.summary, bundle);
+            hydrateFromSavedSummary(savedRes.summary, currentPageBundle);
             return;
           }
         } catch { /* fallback to fresh LLM run */ }
+        if (crawlP) {
+          await Promise.race([crawlP, new Promise((resolve) => setTimeout(resolve, 900))]);
+        }
+        const bundle = currentPageBundle || await extractAndCacheMainPage();
         run('page', bundle.mainPage.markdown, '', null, { auto: true, bundle });
       } else if (!visHooked) {
         visHooked = true;

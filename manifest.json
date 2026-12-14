@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Rox Lens",
-  "version": "0.9.1",
+  "version": "0.10.0",
   "description": "Keyboard-driven AI overlay: full-page & subpage intelligence, 5-stream synthesis, rich hover glossary, Slack full logging, and automatic Obsidian vault sync.",
   "permissions": ["storage", "contextMenus", "alarms", "scripting", "activeTab", "unlimitedStorage", "downloads"],
   "host_permissions": [
