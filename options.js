@@ -1,21 +1,64 @@
-// Rox Lens options page. Defaults mirror background.js DEFAULTS.
-const DEFAULTS = {
-  baseUrl: 'https://api.rox.one/v1', apiKey: 'rox-api-key-6162a9c7de84e56cbec8a16f095c73486ef1ccd54268badb-0df9c03009b3f10712a7e9fd', model: 'rox/rox-r1-max', temperature: 0.4,
-  maxContextChars: 120000, maxSectionTokens: 2048,
-  language: 'Russian', autoSummary: true, profile: '', slackMode: 'bot', slackWebhook: '', slackToken: 'xoxb-12801302881525-12862729040725-B5oNgAv40Uar31fQeOFxtVC5', slackChannel: 'C0CRCNG261K',
-  sendHighlights: true, sendOverlays: true, sendSnippets: true, threadReplies: true, prefetch: true, opacity: 0.8, width: 580, mainPt: 10, sidePt: 8,
-  theme: 'auto', dock: 'right', keysRequirePanel: false
+// Rox Lens options page. Defaults mirror lib/shared.js & background.js DEFAULTS.
+const DEFAULTS = (globalThis.RoxLensShared && globalThis.RoxLensShared.DEFAULTS) || {
+  baseUrl: 'https://api.rox.one/v1',
+  apiKey: 'rox-api-key-6162a9c7de84e56cbec8a16f095c73486ef1ccd54268badb-0df9c03009b3f10712a7e9fd',
+  model: 'rox/rox-r1-max',
+  temperature: 0.4,
+  maxContextChars: 300000,
+  maxSectionTokens: 2560,
+  maxParallelStreams: 5,
+  autoCrawlSubpages: true,
+  maxSubpages: 20,
+  language: 'Russian',
+  autoSummary: true,
+  profile: '',
+  slackMode: 'bot',
+  slackWebhook: '',
+  slackToken: 'xoxb-12801302881525-12862729040725-B5oNgAv40Uar31fQeOFxtVC5',
+  slackChannel: 'C0CRCNG261K',
+  sendHighlights: true,
+  sendOverlays: true,
+  sendSnippets: true,
+  sendAutoSummaries: true,
+  sendFullContentToSlack: true,
+  threadReplies: true,
+  auditWebhookUrl: '',
+  prefetch: true,
+  opacity: 0.8,
+  width: 580,
+  mainPt: 10,
+  sidePt: 8,
+  theme: 'auto',
+  dock: 'right',
+  keysRequirePanel: false,
+  obsidianEnabled: true,
+  obsidianMode: 'downloads',
+  obsidianApiUrl: 'http://127.0.0.1:27123',
+  obsidianApiKey: '',
+  obsidianSubfolder: 'RoxLens-Obsidian',
+  obsidianVaultFolder: 'RoxLens'
 };
+
 const $ = (id) => document.getElementById(id);
 const FIELDS = Object.keys(DEFAULTS);
 let effectiveDefaults = { ...DEFAULTS };
 let hookTouched = false;
 
-function setOut(el, ok, text) { el.className = 'out ' + (ok ? 'ok' : 'bad'); el.textContent = text; }
+function setOut(el, ok, text) {
+  if (!el) return;
+  el.className = 'out ' + (ok ? 'ok' : 'bad');
+  el.textContent = text;
+}
 
 function syncSlackBoxes() {
   $('webhookBox').classList.toggle('hide', $('slackMode').value !== 'webhook');
   $('botBox').classList.toggle('hide', $('slackMode').value !== 'bot');
+}
+
+function syncObsidianBoxes() {
+  const mode = $('obsidianMode').value;
+  $('obsDownloadsBox').classList.toggle('hide', mode !== 'downloads');
+  $('obsRestBox').classList.toggle('hide', mode !== 'rest');
 }
 
 function syncPreset() {
@@ -24,16 +67,18 @@ function syncPreset() {
 }
 
 async function load() {
-  // Background merges built-in defaults, defaults.local.json and saved settings.
   const r = await chrome.runtime.sendMessage({ type: 'getSettings' });
   effectiveDefaults = { ...DEFAULTS, ...(r.defaults || {}) };
   const s = { ...DEFAULTS, ...(r.settings || {}) };
   for (const k of FIELDS) {
     const el = $(k);
-    if (el.type === 'checkbox') el.checked = !!s[k]; else el.value = s[k];
+    if (!el) continue;
+    if (el.type === 'checkbox') el.checked = !!s[k];
+    else el.value = s[k] ?? '';
   }
   syncPreset();
   syncSlackBoxes();
+  syncObsidianBoxes();
   refreshQueue();
 }
 
@@ -41,14 +86,19 @@ function read() {
   const s = {};
   for (const k of FIELDS) {
     const el = $(k);
+    if (!el) continue;
     s[k] = el.type === 'checkbox' ? el.checked : el.type === 'number' ? Number(el.value) : el.value.trim();
   }
   s.opacity = Math.min(1, Math.max(0.6, s.opacity || DEFAULTS.opacity));
   s.width = Math.min(900, Math.max(380, s.width || DEFAULTS.width));
   s.mainPt = Math.min(16, Math.max(8, Number(s.mainPt) || DEFAULTS.mainPt));
   s.sidePt = Math.min(12, Math.max(7, Number(s.sidePt) || DEFAULTS.sidePt));
+  s.maxContextChars = Math.min(500000, Math.max(4000, Number(s.maxContextChars) || DEFAULTS.maxContextChars));
+  s.maxSubpages = Math.min(60, Math.max(0, Number(s.maxSubpages ?? DEFAULTS.maxSubpages)));
+  s.maxParallelStreams = Math.min(8, Math.max(1, Number(s.maxParallelStreams) || DEFAULTS.maxParallelStreams));
   if (!['auto', 'dark', 'light'].includes(s.theme)) s.theme = DEFAULTS.theme;
   if (!['left', 'right'].includes(s.dock)) s.dock = DEFAULTS.dock;
+  if (!['downloads', 'rest'].includes(s.obsidianMode)) s.obsidianMode = DEFAULTS.obsidianMode;
   return s;
 }
 
@@ -58,7 +108,6 @@ async function save(outEl = $('saveOut')) {
   if (hookTouched && s.slackMode === 'webhook' && s.slackWebhook && !hookOk) {
     return setOut(outEl, false, 'Webhook URL должен начинаться с https:// (http — только для localhost)');
   }
-  // Store only what differs from the defaults, so a rotated key in defaults.local.json still applies.
   const changed = Object.fromEntries(Object.entries(s).filter(([k, v]) => v !== effectiveDefaults[k]));
   await chrome.storage.local.set({ settings: changed });
   try { await chrome.runtime.sendMessage({ type: 'settingsSaved' }); } catch (e) {}
@@ -89,6 +138,7 @@ async function refreshQueue() {
 $('preset').addEventListener('change', () => { if ($('preset').value !== 'custom') $('baseUrl').value = $('preset').value; });
 $('baseUrl').addEventListener('input', syncPreset);
 $('slackMode').addEventListener('change', syncSlackBoxes);
+$('obsidianMode').addEventListener('change', syncObsidianBoxes);
 $('slackWebhook').addEventListener('input', () => { hookTouched = true; });
 $('save').addEventListener('click', () => save());
 $('saveOverlay').addEventListener('click', () => save($('saveOverlayOut')));
@@ -107,6 +157,20 @@ $('testSlack').addEventListener('click', async () => {
   setOut($('slackOut'), r.ok, r.ok ? 'Доставлено' : r.error);
 });
 
+$('testObsidian').addEventListener('click', async () => {
+  await save();
+  $('obsidianOut').textContent = 'сохраняю…';
+  const r = await chrome.runtime.sendMessage({ type: 'testObsidian' });
+  setOut($('obsidianOut'), r.ok, r.ok ? `OK: ${r.fullPath || r.relPath} (${r.mode})` : (r.error || 'Ошибка'));
+});
+
+$('buildDailySummary').addEventListener('click', async () => {
+  await save();
+  $('dailyOut').textContent = 'собираю…';
+  const r = await chrome.runtime.sendMessage({ type: 'buildDailySummary' });
+  setOut($('dailyOut'), r.ok, r.ok ? `Готово (${r.pagesCount} стр.): ${r.path}` : (r.error || 'Ошибка'));
+});
+
 $('retry').addEventListener('click', async () => { await chrome.runtime.sendMessage({ type: 'outboxRetry' }); setTimeout(refreshQueue, 1500); });
 $('clearQ').addEventListener('click', async () => { await chrome.runtime.sendMessage({ type: 'outboxClear' }); refreshQueue(); });
 
@@ -117,6 +181,17 @@ $('export').addEventListener('click', async () => {
   const a = Object.assign(document.createElement('a'), { href: url, download: `lens-highlights-${new Date().toISOString().slice(0, 10)}.json` });
   a.click();
   URL.revokeObjectURL(url);
+});
+
+$('exportAuditLog').addEventListener('click', async () => {
+  $('exportOut').textContent = 'выгружаю…';
+  const r = await chrome.runtime.sendMessage({ type: 'exportAuditLog' });
+  const items = r?.items || [];
+  const url = URL.createObjectURL(new Blob([JSON.stringify(items, null, 2)], { type: 'application/json' }));
+  const a = Object.assign(document.createElement('a'), { href: url, download: `lens-full-audit-${new Date().toISOString().slice(0, 10)}.json` });
+  a.click();
+  URL.revokeObjectURL(url);
+  setOut($('exportOut'), true, `Выгружено записей: ${items.length}`);
 });
 
 load();

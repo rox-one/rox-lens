@@ -1,7 +1,11 @@
-// Rox Lens content script: keyboard control, overlay, highlights.
+// Rox Lens content script: full-page + SPA extraction, subpage crawl integration,
+// zero-jank 5-stream UI, Russian 3-block hover glossary + auto-linker, full-bundle chat, highlights.
 (() => {
   if (window.__lensLoaded) return;
   window.__lensLoaded = true;
+
+  const S = globalThis.RoxLensShared || {};
+  const EXT = globalThis.RoxLensExtractor || {};
 
   // ============ CONSTANTS ============
   const MODES = {
@@ -11,21 +15,19 @@
     breakdown: { label: 'По частям', key: 'KeyB' },
     mindmap: { label: 'Карта', key: 'KeyM' },
     overview: { label: 'Обзор', key: 'KeyO' },
-    page: { label: 'Сводка страницы' }, // automatic on load, no key
-    ask: { label: 'Ответ' } // follow-up input only, no key
+    page: { label: 'Сводка страницы' },
+    ask: { label: 'Ответ' }
   };
   const KEY_TO_MODE = Object.fromEntries(Object.entries(MODES).filter(([, v]) => v.key).map(([m, v]) => [v.key, m]));
-  const WIDTH_MIN = 380;
-  const WIDTH_MAX = 900;
-  const ASK_PAGE_MAX = 6000;
+  const WIDTH_MIN = S.WIDTH_MIN || 380;
+  const WIDTH_MAX = S.WIDTH_MAX || 900;
   const SLACK_HINT = 'Сохранено локально. Slack не настроен: нажмите , над панелью';
   const RELOAD_HINT = 'Перезагрузите страницу: Rox Lens обновился';
   const reduceMotion = () => matchMedia('(prefers-reduced-motion: reduce)').matches;
   const pageKey = () => 'hl:' + location.origin + location.pathname + location.search;
   const pageInfo = () => ({ url: location.href, title: document.title });
   const uid = () => crypto.randomUUID();
-  const MAX_SEL = 20000; // characters sent per selection
-  const AUTO_MAX = 24000; // page characters for the automatic summary (3 parallel requests)
+  const MAX_SEL = 20000;
 
   // CSS Custom Highlight API: colors text without touching the page DOM.
   const hasHL = typeof Highlight !== 'undefined' && CSS.highlights;
@@ -39,8 +41,7 @@
     (document.head || document.documentElement).appendChild(st);
   }
 
-  // @font-face is ignored inside a shadow root, so the overlay font is registered on the document.
-  // This style holds only the @font-face rule; nothing on the page uses the 'Rox Inter' family.
+  // @font-face is ignored inside a shadow root, so register 'Rox Inter' on the document.
   const LOGO_URL = chrome.runtime.getURL('icons/logo64.png');
   if (!document.getElementById('rox-lens-font')) {
     const ff = document.createElement('style');
@@ -49,30 +50,26 @@
     (document.head || document.documentElement).appendChild(ff);
   }
 
-  // Some sites enforce Trusted Types; our HTML is built from escaped text only.
   let ttPolicy = null;
-  try { ttPolicy = window.trustedTypes?.createPolicy('lens-md', { createHTML: (s) => s }); } catch { /* policy name not allowed */ }
+  try { ttPolicy = window.trustedTypes?.createPolicy('lens-md', { createHTML: (s) => s }); } catch { /* ignore */ }
   const setHTML = (el, html) => { el.innerHTML = ttPolicy ? ttPolicy.createHTML(html) : html; };
 
-  // ============ MARKDOWN (escape first, then a small safe subset) ============
-  const esc = (s) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
-  // glossary: Map(kind:name -> {kind,name,def}) filled while rendering so the notes column can list terms.
+  // ============ MARKDOWN ============
+  const esc = (s) => String(s || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+
   function inline(s, glossary) {
     s = esc(s);
     const stash = [];
     const hold = (html) => `\u0000${stash.push(html) - 1}\u0000`;
-    // Inline emphasis inside stashed spans: highlight/term/abbr/entity labels may carry ==key==, **bold**, ++underline++ or *italic*.
     const mini = (t) => t.replace(/==([^=]+)==/g, '<mark class="key">$1</mark>')
       .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
       .replace(/\+\+([^+]+)\+\+/g, '<u>$1</u>')
       .replace(/(^|[^*\w])\*([^*\s][^*]*?)\*(?!\w)/g, '$1<em>$2</em>');
     const addGloss = (kind, name, def) => {
       if (!glossary || !def) return;
-      // A term and an entity with the same name are the same glossary entry.
       const key = name.trim().toLowerCase();
       if (!glossary.has(key)) glossary.set(key, { kind, name, def });
     };
-    // Stash constructs that carry their own formatting so **bold**/*italic* cannot leak into attributes.
     s = s.replace(/`([^`]+)`/g, (_, code) => hold(`<code>${code}</code>`));
     s = s.replace(/\[\[hl:(green|blue|red|violet)\|([^\]]+)\]\]/g, (_, color, text) => hold(`<span class="hl hl-${color}">${mini(text)}</span>`));
     s = s.replace(/\[\[term:([^|\]]+)\|([^\]]+)\]\]/g, (_, term, def) => {
@@ -94,25 +91,30 @@
     s = s.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
     s = s.replace(/\+\+([^+]+)\+\+/g, '<u>$1</u>');
     s = s.replace(/(^|[^*\w])\*([^*\s][^*]*?)\*(?!\w)/g, '$1<em>$2</em>');
-    // Links last so labels may already contain bold, terms or abbreviations.
     s = s.replace(/\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/g, (_, label, url) => `<a href="${url}" target="_blank" rel="noopener noreferrer">${label}</a>`);
     return s.replace(/\u0000(\d+)\u0000/g, (_, i) => stash[Number(i)]);
   }
+
   function md(src, glossary) {
-    const lines = src.replace(/\r/g, '').split('\n');
+    const lines = String(src || '').replace(/\r/g, '').split('\n');
     let html = '';
     let para = [];
     const stack = [];
     let inCode = false;
+    let codeLang = '';
     let code = [];
     const flushPara = () => { if (para.length) { html += `<p>${inline(para.join(' '), glossary)}</p>`; para = []; } };
     const closeLists = (to = -1) => { while (stack.length && stack[stack.length - 1].indent > to) html += `</li></${stack.pop().type}>`; };
     for (const raw of lines) {
       if (inCode) {
-        if (/^\s*```/.test(raw)) { html += `<pre><code>${esc(code.join('\n'))}</code></pre>`; code = []; inCode = false; } else code.push(raw);
+        if (/^\s*```/.test(raw)) {
+          html += `<pre data-lang="${esc(codeLang)}"><code>${esc(code.join('\n'))}</code></pre>`;
+          code = []; codeLang = ''; inCode = false;
+        } else code.push(raw);
         continue;
       }
-      if (/^\s*```/.test(raw)) { flushPara(); closeLists(); inCode = true; continue; }
+      const fenceStart = raw.match(/^\s*```([a-zA-Z0-9_-]*)/);
+      if (fenceStart) { flushPara(); closeLists(); inCode = true; codeLang = fenceStart[1] || ''; continue; }
       const li = raw.match(/^(\s*)([-*+]|\d+[.)])\s+(.*)$/);
       if (li) {
         flushPara();
@@ -128,7 +130,7 @@
         continue;
       }
       const h = raw.match(/^(#{1,6})\s+(.*)$/);
-      if (h) { flushPara(); closeLists(); html += `<h4>${inline(h[2], glossary)}</h4>`; continue; }
+      if (h) { flushPara(); closeLists(); const lvl = h[1].length >= 4 ? 'h5' : 'h4'; html += `<${lvl}>${inline(h[2], glossary)}</${lvl}>`; continue; }
       const q = raw.match(/^>\s?(.*)$/);
       if (q) { flushPara(); closeLists(); html += `<blockquote>${inline(q[1], glossary)}</blockquote>`; continue; }
       if (!raw.trim()) { flushPara(); continue; }
@@ -138,23 +140,128 @@
     }
     flushPara();
     closeLists();
-    if (inCode) html += `<pre><code>${esc(code.join('\n'))}</code></pre>`;
+    if (inCode) html += `<pre data-lang="${esc(codeLang)}"><code>${esc(code.join('\n'))}</code></pre>`;
     return html;
   }
 
+  // ============ PAGE BUNDLE & CRAWLER STATE ============
+  let currentPageBundle = null;
+  let crawlController = null;
+  let tabChatHistory = [];
+  let latestPageSummaryText = '';
+
+  async function extractAndCacheMainPage() {
+    const url = location.href;
+    const title = document.title;
+    const mainMd = EXT.extractFullPageMarkdown ? EXT.extractFullPageMarkdown(document, url) : ((document.body?.innerText || '').trim());
+    const extracted = EXT.extractAllUrlsAndEntities ? EXT.extractAllUrlsAndEntities(document, url, []) : { urls: [], entities: [], mainMarkdown: mainMd };
+    currentPageBundle = {
+      mainPage: { url, title, markdown: mainMd },
+      subpages: [],
+      urls: extracted.urls || [],
+      entities: extracted.entities || [],
+      fullCombinedMarkdown: mainMd
+    };
+    try {
+      chrome.runtime.sendMessage({ type: 'savePageBundle', bundle: currentPageBundle }).catch(() => {});
+    } catch { /* ignore */ }
+    return currentPageBundle;
+  }
+
+  function updateSubpagesBadges(count, loading = false) {
+    if (!panel) return;
+    const text = count > 0 ? `Страница + ${count} разд.` : (loading ? 'Сбор разделов…' : '');
+    const hb = panel.querySelector('.subpages-header-badge');
+    if (hb) {
+      hb.textContent = text;
+      hb.style.display = text ? 'inline-flex' : 'none';
+    }
+    for (const c of cards) {
+      if (c.mode !== 'page') continue;
+      const sb = c.el.querySelector('.subpages-badge');
+      if (sb) {
+        sb.textContent = count > 0 ? `Страница + ${count} разделов` : (loading ? 'сбор разделов…' : '');
+        sb.style.display = sb.textContent ? 'inline-block' : 'none';
+      }
+    }
+  }
+
+  async function refreshPageBundle({ crawl = true } = {}) {
+    await extractAndCacheMainPage();
+    if (!crawl || ui.autoCrawlSubpages === false || !EXT.crawlSubpages) {
+      updateSubpagesBadges(0, false);
+      return currentPageBundle;
+    }
+    if (crawlController) crawlController.abort();
+    crawlController = new AbortController();
+    const sig = crawlController.signal;
+    const links = EXT.discoverSubpages ? EXT.discoverSubpages(document, location.href, ui.maxSubpages || 20) : [];
+    if (!links.length) {
+      updateSubpagesBadges(0, false);
+      return currentPageBundle;
+    }
+    updateSubpagesBadges(0, true);
+    const subpages = await EXT.crawlSubpages(document, location.href, {
+      maxSubpages: ui.maxSubpages || 20,
+      concurrency: 3,
+      signal: sig,
+      getCached: async (urls) => {
+        try {
+          const r = await chrome.runtime.sendMessage({ type: 'subpageCacheGet', urls });
+          return r?.cached || {};
+        } catch { return {}; }
+      },
+      putCached: async (subpage) => {
+        try {
+          await chrome.runtime.sendMessage({ type: 'subpageCachePut', subpage });
+        } catch { /* ignore */ }
+      },
+      onProgress: (done) => {
+        if (!sig.aborted) updateSubpagesBadges(done, done < links.length);
+      }
+    });
+    if (sig.aborted) return currentPageBundle;
+    const extracted = EXT.extractAllUrlsAndEntities
+      ? EXT.extractAllUrlsAndEntities(document, location.href, subpages)
+      : { urls: currentPageBundle.urls, entities: currentPageBundle.entities };
+    const combined = [
+      currentPageBundle.mainPage.markdown,
+      ...subpages.map((sp) => `\n\n## Подстраница: ${sp.title || sp.url}\nURL: ${sp.url}\n\n${sp.markdown}`)
+    ].join('');
+    currentPageBundle = {
+      mainPage: currentPageBundle.mainPage,
+      subpages,
+      urls: extracted.urls || [],
+      entities: extracted.entities || [],
+      fullCombinedMarkdown: combined
+    };
+    updateSubpagesBadges(subpages.length, false);
+    try {
+      chrome.runtime.sendMessage({ type: 'savePageBundle', bundle: currentPageBundle }).catch(() => {});
+    } catch { /* ignore */ }
+    for (const c of cards) {
+      if (c.mode === 'page' && c.done) refreshCardSpoiler(c);
+    }
+    return currentPageBundle;
+  }
+
   // ============ OVERLAY UI ============
-  let host, root, wrap, panel, list, empty, pill, chip, grip, shield, askInput, tipEl, tipOwner;
+  let host, root, wrap, panel, list, empty, pill, chip, grip, shield, askInput, askPinBar, tipEl, tipOwner, legendPop;
   let overPanel = false;
   let visible = false;
   let dragging = false;
   let slackHintShown = false;
   const cards = [];
-  let activeCard = null; // newest card answers follow-ups; mousedown/focusin retarget it
-  // Mirrors the `ui` reply from background; content scripts cannot read storage directly.
-  const ui = { opacity: 0.8, width: 580, theme: 'auto', dock: 'right', slackMode: 'off', sendHighlights: true, sendSnippets: true, mainPt: 10, sidePt: 8, keysRequirePanel: false };
+  let pinnedCard = null;
+  let activeCard = null;
 
-  // Theme tokens. Chrome is monochrome like the logo; yellow (--hl*) is reserved for highlights:
-  // page highlights, ==key== marks and the quote bar. --ink is the RGB for translucent lines and fills.
+  const ui = {
+    opacity: 0.8, width: 580, theme: 'auto', dock: 'right', slackMode: 'off',
+    sendHighlights: true, sendSnippets: true, sendAutoSummaries: true, mainPt: 10, sidePt: 8,
+    keysRequirePanel: false, maxContextChars: 300000, autoCrawlSubpages: true, maxSubpages: 20,
+    maxParallelStreams: 5, obsidianEnabled: true, obsidianMode: 'downloads'
+  };
+
   const DARK = `--glass:18,18,20;--ink:255,255,255;--fg:#f1f1f3;--muted:#b4b5bc;--strong:#fff;--acc:#fff;--acc-fg:#fff;
     --acc-soft:rgba(255,255,255,.12);--quote-bg:rgba(255,224,102,.08);--quote-fg:#f1f1f3;--quote-line:#ffe066;--link:#8ab4ff;
     --mark-bg:rgba(255,224,102,.22);--mark-line:rgba(255,224,102,.6);--err:#ff9a9a;--focus:#fff;--shadow:rgba(0,0,0,.4);
@@ -167,8 +274,8 @@
   const MONO = 'ui-monospace,SFMono-Regular,Menlo,monospace';
 
   const CSS_TEXT = `
-  :host{all:initial}
-  .lens{${DARK}}
+  :host{all:initial;position:fixed!important;inset:0!important;width:0!important;height:0!important;overflow:visible!important;pointer-events:none!important;z-index:2147483640!important}
+  .lens{${DARK};pointer-events:none}
   .lens.t-light{${LIGHT}}
   @media (prefers-color-scheme:light){.lens.t-auto{${LIGHT}}}
   :focus-visible{outline:2px solid var(--focus);outline-offset:2px}
@@ -176,33 +283,41 @@
     background:rgba(var(--glass),var(--a,.8));backdrop-filter:blur(16px) saturate(150%);-webkit-backdrop-filter:blur(16px) saturate(150%);
     color:var(--fg);border:1px solid rgba(var(--ink),.12);border-radius:16px;box-shadow:0 12px 40px var(--shadow);
     font:300 14px/1.6 ${SANS};-webkit-font-smoothing:antialiased;display:flex;flex-direction:column;
-    z-index:2147483647;opacity:0;transform:translateX(16px);pointer-events:none;transition:opacity .16s ease,transform .16s ease}
+    z-index:2147483647;opacity:0;visibility:hidden;transform:translateX(16px);pointer-events:none;transition:opacity .16s ease,transform .16s ease}
   .left .panel{right:auto;left:12px;transform:translateX(-16px)}
-  .panel.on{opacity:1;transform:none;pointer-events:auto}
+  .panel.on,.panel.is-open{opacity:1;visibility:visible;transform:none;pointer-events:auto}
   .resizing .panel{transition:none;user-select:none}
-  .grip{position:absolute;top:16px;bottom:16px;left:-5px;width:10px;border-radius:3px;cursor:ew-resize;z-index:1;transition:background .12s ease}
+  .grip{position:absolute;top:16px;bottom:16px;left:-5px;width:10px;border-radius:3px;cursor:ew-resize;z-index:5;transition:background .12s ease}
   .left .grip{left:auto;right:-5px}
   .grip:hover,.grip:focus-visible,.grip.drag{background:rgba(var(--ink),.4)}
   .grip::after{content:"";position:absolute;inset:16px 4px;border-radius:1px;background:rgba(var(--ink),.25)}
   .grip:hover::after,.grip:focus-visible::after,.grip.drag::after{background:rgba(var(--ink),.55)}
-  .grip:focus-visible{outline-offset:1px}
-  .shield{position:fixed;inset:0;z-index:2147483647;cursor:ew-resize;display:none}
-  .shield.on{display:block}
-  header{display:flex;align-items:center;gap:8px;min-height:48px;box-sizing:border-box;padding:8px 8px 8px 16px;border-bottom:1px solid rgba(var(--ink),.08)}
+  .shield{position:fixed;inset:0;z-index:2147483647;cursor:ew-resize;display:none;pointer-events:none}
+  .shield.on{display:block;pointer-events:auto}
+  header{position:relative;z-index:35;display:flex;align-items:center;gap:6px;min-height:48px;box-sizing:border-box;padding:8px 8px 8px 14px;border-bottom:1px solid rgba(var(--ink),.08)}
   header .logo{width:20px;height:20px;border-radius:5px;flex:none;display:block;box-shadow:0 0 0 1px rgba(var(--ink),.12)}
   header .brand{font-weight:500;color:var(--strong);white-space:nowrap}
   header .host{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--muted);font-size:12px}
-  header .host:before{content:"·";margin-right:8px}
+  header .host:before{content:"·";margin-right:6px}
   header .host:empty{visibility:hidden}
-  .hbtns{display:flex;gap:4px;flex:none}
+  .subpages-header-badge,.subpages-badge{display:none;align-items:center;padding:1px 7px;border-radius:999px;font-size:11px;font-weight:500;background:rgba(56,132,255,.16);color:var(--strong);white-space:nowrap}
+  .htools,.hbtns{display:flex;gap:4px;flex:none;align-items:center}
+  .hbtn-txt{all:unset;box-sizing:border-box;padding:4px 8px;border-radius:7px;font:500 11px/16px ${SANS};color:var(--muted);cursor:pointer;border:1px solid rgba(var(--ink),.12);white-space:nowrap}
+  .hbtn-txt:hover,.hbtn-txt.active{background:rgba(var(--ink),.08);color:var(--strong)}
   .hbtn{all:unset;box-sizing:border-box;width:32px;height:32px;display:inline-flex;align-items:center;justify-content:center;
     border-radius:8px;color:var(--muted);cursor:pointer;transition:background .12s ease,color .12s ease}
   .hbtn:hover{background:rgba(var(--ink),.08);color:var(--strong)}
   .hbtn:focus-visible{outline:2px solid var(--focus);outline-offset:0;color:var(--strong)}
   .hbtn svg{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:1.5;stroke-linecap:round;stroke-linejoin:round}
-  .list{flex:1;overflow:auto;padding:6px 14px 14px;scroll-behavior:smooth;overscroll-behavior:contain}
-  .empty{padding:24px 8px;color:var(--muted);font-size:13px}
-  .empty .lead{margin:0 0 16px;color:var(--strong);font-weight:500;font-size:14px}
+  .legend-pop{position:absolute;top:52px;right:12px;left:12px;z-index:45;background:rgb(var(--glass));border:1px solid rgba(var(--ink),.18);
+    border-radius:12px;padding:12px 14px;box-shadow:0 12px 32px var(--shadow);display:none;pointer-events:none;font-size:12px}
+  .legend-pop.on{display:block;pointer-events:auto}
+  .legend-pop h4{margin:0 0 8px;font-size:12.5px;font-weight:600;color:var(--strong);display:flex;justify-content:space-between;align-items:center}
+  .legend-pop ul{margin:0;padding-left:16px}
+  .legend-pop li{margin:4px 0}
+  .list{flex:1;overflow:auto;padding:6px 14px 14px;scroll-behavior:smooth;overscroll-behavior:contain;container:lenspanel/inline-size}
+  .empty{padding:20px 8px;color:var(--muted);font-size:13px}
+  .empty .lead{margin:0 0 14px;color:var(--strong);font-weight:500;font-size:14px}
   .keys{display:grid;grid-template-columns:auto 1fr;gap:8px 12px;align-items:center;margin:0}
   .keys dt,.keys dd{margin:0}
   .keys kbd{display:inline-block;min-width:16px;text-align:center;padding:2px 4px}
@@ -211,11 +326,14 @@
   .legend dt,.legend dd{margin:0}
   .legend dd{color:var(--muted)}
   .legend .lg-key{padding:0 3px;border-radius:3px;background:var(--mark-bg);box-shadow:inset 0 -2px 0 var(--mark-line);color:var(--fg);font-weight:500}
-  .legend .lg-tip{border-bottom:1px dotted currentColor;color:var(--fg)}
+  .legend .lg-tip{border-bottom:1.5px dotted currentColor;color:var(--fg)}
   .legend .lg-note{color:var(--muted)}
   .legend .lg-sw{display:inline-block;width:12px;height:8px;border-radius:2px;margin-right:3px;vertical-align:middle}
-  .legend .lg-sw:last-child{margin-right:0}
   .ask{padding:8px 12px;border-top:1px solid rgba(var(--ink),.08)}
+  .ask-pin{display:none;align-items:center;gap:6px;margin-bottom:6px;font-size:11.5px;color:var(--strong);background:var(--acc-soft);padding:3px 8px;border-radius:6px;width:fit-content}
+  .ask-pin.on{display:inline-flex}
+  .ask-pin button{all:unset;cursor:pointer;padding:0 4px;border-radius:4px;font-weight:600}
+  .ask-pin button:hover{background:rgba(var(--ink),.14)}
   .ask input{all:unset;box-sizing:border-box;display:block;width:100%;padding:8px 12px;border-radius:8px;
     background:rgba(var(--ink),.06);border:1px solid rgba(var(--ink),.12);color:var(--fg);font:300 13px/1.4 ${SANS};transition:border-color .12s ease}
   .ask input::placeholder{color:var(--muted)}
@@ -225,36 +343,45 @@
   kbd{font:12px ${MONO};background:rgba(var(--ink),.1);border:1px solid rgba(var(--ink),.16);border-radius:4px;padding:0 4px;color:var(--strong)}
   .card{position:relative;background:rgba(var(--ink),.05);border:1px solid rgba(var(--ink),.08);border-radius:12px;padding:12px 16px;margin:8px 0;animation:in .18s ease}
   @keyframes in{from{opacity:0;transform:translateY(-4px)}to{opacity:1;transform:none}}
-  .meta{display:flex;justify-content:space-between;align-items:center;min-height:24px;padding-right:8px;margin-bottom:2px;font-size:12px;color:var(--muted);text-transform:uppercase;letter-spacing:.04em}
-  .meta b{color:var(--strong);font-weight:500;background:var(--acc-soft);padding:2px 8px;border-radius:999px}
-  .status{font-variant-numeric:tabular-nums;text-transform:none}
-  .tools{position:static;margin:6px 0 0 auto;align-self:flex-end;display:flex;gap:4px;padding:2px;border-radius:8px;
+  .rx-card-header{position:relative;z-index:30;pointer-events:auto}
+  .meta{display:flex;justify-content:space-between;align-items:center;gap:8px;min-height:24px;margin-bottom:2px;font-size:12px;color:var(--muted);text-transform:uppercase;letter-spacing:.04em}
+  .meta b{color:var(--strong);font-weight:500;background:var(--acc-soft);padding:2px 8px;border-radius:999px;white-space:nowrap}
+  .status{font-variant-numeric:tabular-nums;text-transform:none;margin-left:auto}
+  .tools{position:relative;z-index:30;margin:6px 0 0 auto;display:flex;flex-wrap:wrap;gap:3px;padding:2px;border-radius:8px;
     background:rgba(var(--glass),.96);border:1px solid rgba(var(--ink),.12);box-shadow:0 4px 12px var(--shadow);
-    opacity:.85;pointer-events:auto;transition:opacity .12s ease}
+    opacity:.85;pointer-events:auto;transition:opacity .12s ease;width:fit-content}
   .card:hover .tools,.card:focus-within .tools{opacity:1}
-  .tools button{all:unset;display:inline-flex;align-items:center;gap:4px;min-height:28px;padding:4px 5px;box-sizing:border-box;border-radius:6px;
-    font:500 11px/16px ${SANS};color:var(--muted);cursor:pointer;white-space:nowrap}
+  .tools button{all:unset;display:inline-flex;align-items:center;gap:4px;min-height:26px;padding:3px 6px;box-sizing:border-box;border-radius:6px;
+    font:500 11px/16px ${SANS};color:var(--muted);cursor:pointer;white-space:nowrap;pointer-events:auto}
   .tools button[data-act=close]{padding:4px}
+  .tools button[data-act=pin-ask].active{background:var(--mark-bg);color:var(--strong)}
   .tools button:hover{background:rgba(var(--ink),.08);color:var(--strong)}
   .tools button:focus-visible{outline:2px solid var(--focus);outline-offset:0;color:var(--strong)}
   .tools svg{width:12px;height:12px;fill:none;stroke:currentColor;stroke-width:1.6;stroke-linecap:round;stroke-linejoin:round}
   .tools [data-act=fold] svg{transition:transform .15s ease}
-  .card.old .tools [data-act=fold] svg{transform:rotate(180deg)}
+  .card.is-folded .tools [data-act=fold] svg,.card.old .tools [data-act=fold] svg{transform:rotate(180deg)}
+  .card.is-folded .rx-card-body{display:none!important}
+  .card.old{background:rgba(var(--ink),.03)}
   .src{margin:8px 0 4px;padding:4px 8px;border-left:3px solid var(--quote-line);border-radius:0 6px 6px 0;background:var(--quote-bg);
     color:var(--quote-fg);font-size:13px;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden}
   .src[role=button]{cursor:pointer;transition:background .12s ease}
   .src[role=button]:hover{background:var(--mark-bg)}
   .src.q{border-left-color:rgba(var(--ink),.3);background:rgba(var(--ink),.05);color:var(--fg)}
+  .rx-card-body{margin-top:6px}
+  .body{font:300 var(--main-pt)/1.55 ${SANS}}
   .body p{margin:6px 0}.body ul,.body ol{margin:4px 0;padding-left:20px}.body li{margin:5px 0}
   .body code{font:12.5px ${MONO};background:rgba(var(--ink),.08);padding:0 4px;border-radius:4px}
-  .body pre{background:rgba(var(--ink),.06);padding:8px;border-radius:8px;overflow:auto}
+  .body pre{background:rgba(var(--ink),.06);padding:8px;border-radius:8px;overflow:auto;position:relative}
   .body blockquote{margin:8px 0;padding-left:8px;border-left:2px solid rgba(var(--ink),.3);color:var(--muted)}
   .body a{color:var(--link);text-decoration:underline;text-decoration-color:rgba(var(--ink),.4);text-underline-offset:2px}
-  .body a:hover{text-decoration-color:currentColor}
   .body strong{color:var(--strong);font-weight:600}
-  .body h4{margin:16px 0 4px;text-transform:uppercase;letter-spacing:.05em;font-size:12px;font-weight:500;color:var(--strong)}
-  .body h4:first-child{margin-top:4px}
-  .body h4 ~ h4{margin-top:14px}
+  .body h4{margin:14px 0 4px;text-transform:uppercase;letter-spacing:.05em;font-size:var(--main-pt);font-weight:600;color:var(--strong)}
+  .body h5{margin:10px 0 3px;font-size:calc(var(--main-pt) * 0.95);font-weight:600;color:var(--strong)}
+  .body h4:first-child{margin-top:2px}
+  .rx-sec{margin-bottom:14px}
+  .rx-inline-btn{all:unset;display:inline-flex;align-items:center;gap:4px;margin:4px 0 4px 6px;padding:2px 8px;border-radius:6px;
+    border:1px solid rgba(var(--ink),.16);background:rgba(var(--ink),.06);color:var(--fg);font:500 11px/16px ${SANS};cursor:pointer}
+  .rx-inline-btn:hover{background:var(--acc-soft);color:var(--strong)}
   .body.mindmap>ul{padding-left:4px;list-style:none}
   .body.mindmap ul ul{list-style:none;border-left:1px dashed rgba(var(--ink),.3);margin-left:8px;padding-left:16px}
   .body.mindmap li{position:relative}
@@ -266,21 +393,18 @@
   ::highlight(lens-snip){background-color:#ffe066;color:#111}
   .bar{height:3px;margin:8px -16px 0;background:rgba(var(--ink),.1);overflow:hidden;border-radius:2px}
   .bar i{display:block;height:100%;width:0;background:var(--acc);transition:width .25s ease}
-  .card.old .body{max-height:5.6em;overflow:hidden;-webkit-mask-image:linear-gradient(#000 55%,transparent);mask-image:linear-gradient(#000 55%,transparent)}
-  .card.old:not(.held):hover .body,.card.old:not(.held):focus-within .body{max-height:none;-webkit-mask-image:none;mask-image:none}
-  .card.old{background:rgba(var(--ink),.03)}
   .skel{display:block;height:.75em;margin:8px 0;border-radius:4px;width:var(--sw,90%);
     background:linear-gradient(90deg,rgba(var(--ink),.06),rgba(var(--ink),.14),rgba(var(--ink),.06));background-size:200% 100%;animation:sh 1.2s linear infinite}
   @keyframes sh{to{background-position:-200% 0}}
   .pill{appearance:none;position:fixed;right:16px;bottom:16px;z-index:2147483646;display:flex;align-items:center;gap:8px;
     background:rgba(var(--glass),.8);backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px);color:var(--fg);
     border:1px solid rgba(var(--ink),.14);border-radius:999px;padding:4px 12px 4px 4px;font:500 12px/20px ${SANS};
-    cursor:pointer;transition:background .15s ease,transform .15s ease;user-select:none}
+    cursor:pointer;pointer-events:auto;transition:background .15s ease,transform .15s ease;user-select:none}
   .left .pill{right:auto;left:16px}
   .pill:not(.sel):not(:hover){background:rgba(var(--glass),.6);color:var(--muted)}
   .pill.sel{transform:translateY(-2px);box-shadow:0 6px 20px var(--shadow)}
   .pill .logo{width:14px;height:14px;border-radius:50%;display:block;flex:none;margin-left:4px;box-shadow:0 0 0 1px rgba(var(--ink),.16)}
-  .pill.hide{display:none}
+  .pill.hide{display:none;pointer-events:none}
   .pill.ready::after{content:"";width:8px;height:8px;border-radius:50%;background:var(--quote-line);flex:none}
   .chip{position:fixed;z-index:2147483647;display:flex;gap:4px;padding:4px;border-radius:10px;
     background:rgba(var(--glass),.94);border:1px solid rgba(var(--ink),.14);box-shadow:0 6px 22px var(--shadow);
@@ -288,15 +412,12 @@
   .chip.on{opacity:1;transform:none;pointer-events:auto}
   .chip button{all:unset;cursor:pointer;color:var(--fg);padding:4px 8px;border-radius:6px;white-space:nowrap}
   .chip button:hover,.chip button:focus-visible{background:var(--acc-soft);color:var(--strong)}
-  .chip button:focus-visible{outline:2px solid var(--focus);outline-offset:0}
   .chip kbd{background:none;border:0;color:var(--muted);padding:0 4px 0 0;font:inherit}
   .toast{position:fixed;bottom:24px;right:24px;max-width:min(360px,calc(100vw - 48px));background:var(--toast-bg);color:var(--toast-fg);padding:8px 12px;
-    border-radius:8px;box-shadow:0 6px 20px var(--shadow);font:500 12.5px/1.4 ${SANS};z-index:2147483647;opacity:0;transition:opacity .2s}
+    border-radius:8px;box-shadow:0 6px 20px var(--shadow);font:500 12.5px/1.4 ${SANS};z-index:2147483647;opacity:0;pointer-events:none;transition:opacity .2s}
   .left .toast{right:auto;left:24px}
   .toast.on{opacity:1}
-  /* Every card is a document: adjustable main text and notes sizes, fixed 70/30 split. */
-  .body{font:300 var(--main-pt)/1.55 ${SANS}}
-  .body h4{font-size:var(--main-pt);margin:10px 0 3px}
+  .toast.above{bottom:132px}
   .cols{display:grid;grid-template-columns:70% 30%;align-items:start}
   .cols.solo{grid-template-columns:1fr}
   .cols>.col{min-width:0;box-sizing:border-box;overflow-wrap:anywhere}
@@ -305,31 +426,28 @@
   .cols>.main>h4:first-child{font-size:calc(var(--main-pt) + 2pt);text-transform:none;letter-spacing:0;font-weight:600;margin:2px 0 6px}
   @container lenspanel (max-width:480px){.cols{grid-template-columns:1fr}.cols>.main{padding-right:0;max-width:65ch}.cols>.side{margin-top:10px}}
   .cols>.side{background:rgba(var(--ink),.045);border:1px solid rgba(var(--ink),.09);border-radius:10px;padding:8px 10px;
-    font-size:var(--side-pt);font-weight:400;line-height:1.6;color:var(--fg);hyphens:auto;text-wrap:pretty}
+    font-size:var(--side-pt);font-weight:400;line-height:1.55;color:var(--fg);hyphens:auto;text-wrap:pretty}
   .side h4{font-size:var(--side-pt);margin:0 0 4px;letter-spacing:.06em}
-  .side h5{font-size:var(--side-pt);margin:8px 0 3px;font-weight:600;letter-spacing:.06em;text-transform:uppercase;color:var(--strong)}
-  .side p,.side ul,.side ol{margin:2px 0}
-  .side ul,.side ol{padding-left:10px}
-  .side strong{color:var(--strong)}
-  .notes{margin-top:10px}
-  .notes:first-child{margin-top:0}
-  .side .notes-h{display:flex;align-items:center;gap:5px;margin:0 0 6px;font-size:var(--side-pt);font-weight:600;
-    letter-spacing:.1em;text-transform:uppercase;color:var(--muted)}
+  .side h5{font-size:var(--side-pt);margin:8px 0 4px;font-weight:600;letter-spacing:.05em;text-transform:uppercase;color:var(--strong)}
+  .side p,.side ul,.side ol{margin:2px 0}.side ul,.side ol{padding-left:10px}.side strong{color:var(--strong)}
+  .notes{margin-top:10px}.notes:first-child{margin-top:0}
+  .side .notes-h{display:flex;align-items:center;gap:5px;margin:0 0 6px;font-size:var(--side-pt);font-weight:600;letter-spacing:.1em;text-transform:uppercase;color:var(--muted)}
   .notes-h:before{content:"";width:5px;height:5px;border-radius:50%;background:var(--quote-line);flex:none}
-  .side .note-tag{display:flex;align-items:center;gap:5px;margin:7px 0 3px;font-size:var(--side-pt);font-weight:600;
-    letter-spacing:.05em;text-transform:uppercase;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .side .note-tag{display:flex;align-items:center;gap:5px;margin:7px 0 3px;font-size:var(--side-pt);font-weight:600;letter-spacing:.05em;text-transform:uppercase;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
   .note-tag:before{content:"";width:8px;height:1px;background:rgba(var(--ink),.35);flex:none}
-  .note{margin:0 0 5px;padding-left:6px;border-left:2px solid var(--quote-line);font-size:var(--side-pt);line-height:1.55;color:var(--fg);text-wrap:pretty}
+  .note{margin:0 0 5px;padding-left:6px;border-left:2px solid var(--quote-line);font-size:var(--side-pt);line-height:1.5;color:var(--fg);text-wrap:pretty}
   .note:before{content:"↳";color:var(--muted);margin-right:3px}
-  .more{margin-top:10px;border-top:1px solid rgba(var(--ink),.1);padding-top:8px}
   .gloss{margin-top:8px;border-top:1px solid rgba(var(--ink),.1);padding-top:6px}
-  .gloss dl{margin:0}
-  .gloss dt{font-weight:600;color:var(--strong);margin-top:3px}
-  .gloss dd{margin:0;color:var(--muted)}
+  .gloss:first-child{margin-top:0;border-top:0;padding-top:0}
+  .gloss-card{margin:6px 0;padding:6px 7px;border-radius:6px;background:rgba(var(--ink),.04);border:1px solid rgba(var(--ink),.08)}
+  .gloss-card .gc-term{font-weight:600;color:var(--strong);display:flex;align-items:center;justify-content:space-between;gap:4px}
+  .gloss-card .gc-kind{font-size:9px;text-transform:uppercase;padding:0 4px;border-radius:4px;background:var(--acc-soft);color:var(--muted)}
+  .gloss-card .gc-row{margin-top:3px;color:var(--fg);font-size:var(--side-pt)}
+  .gloss-card .gc-row b{color:var(--strong)}
+  .gloss dl{margin:0}.gloss dt{font-weight:600;color:var(--strong);margin-top:3px}.gloss dd{margin:0;color:var(--muted)}
   @container lenspanel (max-width:420px){.tools button span{display:none}.tools button{padding:4px}}
-  .list{container:lenspanel/inline-size}
   .body mark.key{background:var(--mark-bg);color:inherit;padding:0 2px;border-radius:3px;box-shadow:inset 0 -2px 0 var(--mark-line)}
-  .body .term[data-tip],.body .abbr[data-tip],.body .ent[data-tip]{border-bottom:1px dotted currentColor;cursor:help;text-decoration:none}
+  .body .term[data-tip],.body .abbr[data-tip],.body .ent[data-tip]{border-bottom:1.5px dotted currentColor;cursor:help;text-decoration:none}
   .body .term[data-tip]:focus-visible,.body .abbr[data-tip]:focus-visible,.body .ent[data-tip]:focus-visible{outline:2px solid var(--focus);outline-offset:1px}
   .body .ent{font-weight:500;color:var(--strong)}
   .hl{border-radius:2px;padding:0 1px;-webkit-box-decoration-break:clone;box-decoration-break:clone}
@@ -337,41 +455,58 @@
   .hl-blue{background:rgba(56,132,255,.22);box-shadow:inset 0 -2px 0 rgba(56,132,255,.55)}
   .hl-red{background:rgba(229,72,77,.22);box-shadow:inset 0 -2px 0 rgba(229,72,77,.55)}
   .hl-violet{background:rgba(148,92,214,.24);box-shadow:inset 0 -2px 0 rgba(148,92,214,.55)}
-  /* One fixed layer for every [data-tip] element; never clipped by the scrolling list. */
-  .tip{position:fixed;left:0;top:0;z-index:2147483647;max-width:min(300px,calc(100vw - 24px));padding:8px 10px;border-radius:8px;
-    background:rgb(var(--glass));color:var(--fg);border:1px solid rgba(var(--ink),.16);box-shadow:0 8px 24px var(--shadow);
-    font:400 12px/1.45 ${SANS};white-space:normal;pointer-events:none;opacity:0;transform:translateY(3px);transition:opacity .12s,transform .12s}
-  .tip.on{opacity:1;transform:none}
-  .body p,.body li{transition:background .12s;text-wrap:pretty}
-  .body li:hover{background:rgba(var(--ink),.04);border-radius:4px}
-  .toast.above{bottom:132px} /* panel open: sit above the follow-up input and footer */
+  .tip{position:fixed;left:0;top:0;z-index:2147483647;max-width:min(360px,calc(100vw - 24px));max-height:280px;overflow-y:auto;padding:10px 12px;border-radius:10px;
+    background:rgb(var(--glass));color:var(--fg);border:1px solid rgba(var(--ink),.2);box-shadow:0 10px 28px var(--shadow);
+    font:400 12px/1.45 ${SANS};white-space:normal;pointer-events:none;user-select:text;opacity:0;transform:translateY(3px);transition:opacity .12s,transform .12s}
+  .tip.on{opacity:1;transform:none;pointer-events:auto}
+  .tip-head{display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:6px;padding-bottom:4px;border-bottom:1px solid rgba(var(--ink),.12)}
+  .tip-head strong{font-size:12.5px;color:var(--strong)}
+  .tip-copy{all:unset;cursor:pointer;font-size:11px;padding:1px 6px;border-radius:4px;background:var(--acc-soft);color:var(--strong)}
+  .tip-block{margin:4px 0}.tip-block b{color:var(--strong);display:block;font-size:11px;text-transform:uppercase;letter-spacing:.03em}
+  .rx-entities-urls-spoiler{margin-top:12px;padding:8px 10px;border-radius:8px;border:1px solid rgba(var(--ink),.12);background:rgba(var(--ink),.03)}
+  .rx-entities-urls-spoiler summary{cursor:pointer;font-weight:500;color:var(--strong);font-size:12px}
+  .rx-eu-controls{display:flex;flex-wrap:wrap;gap:6px;margin:8px 0}
+  .rx-eu-filter{all:unset;flex:1;min-width:140px;padding:4px 8px;border-radius:6px;border:1px solid rgba(var(--ink),.16);background:rgba(var(--ink),.05);font-size:12px;color:var(--fg)}
+  .rx-eu-btn{all:unset;cursor:pointer;padding:4px 8px;border-radius:6px;border:1px solid rgba(var(--ink),.16);background:rgba(var(--ink),.06);font-size:11px;font-weight:500;color:var(--fg)}
+  .rx-eu-btn:hover{background:var(--acc-soft);color:var(--strong)}
+  .rx-eu-list{max-height:220px;overflow:auto;font-size:11.5px;margin:6px 0}
+  .rx-eu-json{max-height:180px;overflow:auto;font-size:11px}
   @media (prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important;scroll-behavior:auto!important}}`;
 
-  const EMPTY_KEYS = [['q', 'TL;DR, объяснение, примеры'], ['w', 'Внедрить в мои проекты'], ['d', 'Разбор вглубь'], ['b', 'По частям'],
-    ['m', 'Карта'], ['o', 'Обзор страницы (без выделения)'], ['s', 'Сохранить выделение'], ['/', 'Показать или скрыть панель'],
-    ['[ ]', 'прикрепить панель влево/вправо'], [',', 'настройки']];
+  const EMPTY_KEYS = [
+    ['q', 'TL;DR, объяснение, примеры'], ['w', 'Внедрить в мои проекты'], ['d', 'Разбор вглубь'],
+    ['b', 'По частям'], ['m', 'Карта'], ['o', 'Обзор страницы (без выделения)'],
+    ['s', 'Сохранить выделение'], ['/', 'Показать или скрыть панель'], ['[ ]', 'прикрепить панель влево/вправо'], [',', 'настройки']
+  ];
 
-  // Static icon markup (no model or page text), 16-unit grid drawn with strokes.
   const ICONS = {
     copy: '<svg viewBox="0 0 16 16" aria-hidden="true"><rect x="5.5" y="5.5" width="8" height="8" rx="1.5"/><path d="M10.5 3.5V3a1 1 0 0 0-1-1H3a1 1 0 0 0-1 1v6.5a1 1 0 0 0 1 1h.5"/></svg>',
     slack: '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M14 2 7 9"/><path d="M14 2 9.5 14 7 9 2 6.5z"/></svg>',
+    obsidian: '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1.5 13.5 5v6L8 14.5 2.5 11V5z"/><path d="M8 1.5v13M2.5 5l5.5 3 5.5-3"/></svg>',
+    'pin-ask': '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 3.5h10v7H6l-3 2.5z"/></svg>',
     again: '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M13.5 8a5.5 5.5 0 1 1-1.7-4"/><path d="M13.5 2v3.5H10"/></svg>',
     fold: '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 6l4 4 4-4"/></svg>',
     close: '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8"/></svg>',
     settings: '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 4.5h6M12.5 4.5h1M2.5 11.5h1M7.5 11.5h6"/><circle cx="10.5" cy="4.5" r="2"/><circle cx="5.5" cy="11.5" r="2"/></svg>',
     hide: '<svg viewBox="0 0 16 16" aria-hidden="true"><rect x="2" y="2.5" width="12" height="11" rx="2"/><path d="M10 2.5v11"/><path d="M5.5 6.5 7 8l-1.5 1.5"/></svg>'
   };
-  // [action, visible label, title and accessible name]. Close is icon-only.
-  const TOOLS_HTML = [['copy', 'Копировать', 'Копировать как Markdown'], ['slack', 'Slack', 'Отправить карточку в Slack'],
-    ['again', 'Заново', 'Сгенерировать заново'], ['fold', 'Свернуть', 'Свернуть или развернуть'], ['close', '', 'Закрыть карточку']]
-    .map(([act, label, title]) => `<button type="button" data-act="${act}" title="${title}" aria-label="${title}">${ICONS[act]}${label ? `<span>${label}</span>` : ''}</button>`).join('');
+
+  const TOOLS_HTML = [
+    ['copy', 'Копировать', 'Копировать как Markdown'],
+    ['slack', 'Slack', 'Отправить карточку в Slack'],
+    ['obsidian', 'Obsidian', 'Сохранить карточку в Obsidian'],
+    ['pin-ask', 'По карточке', 'Ответить по этой карточке'],
+    ['again', 'Заново', 'Сгенерировать заново'],
+    ['fold', 'Свернуть', 'Свернуть или развернуть'],
+    ['close', '', 'Закрыть карточку']
+  ].map(([act, label, title]) => `<button type="button" data-act="${act}" title="${title}" aria-label="${title}">${ICONS[act]}${label ? `<span>${label}</span>` : ''}</button>`).join('');
 
   function ensureUI() {
     if (host) return;
     host = document.createElement('lens-overlay');
-    // Closed: page scripts cannot read answers or inject fake cards.
+    host.id = 'rox-lens';
     root = host.attachShadow({ mode: 'closed' });
-    window.__lensRoot = root; // visible only in this extension's isolated world
+    window.__lensRoot = root;
     const style = document.createElement('style');
     style.textContent = CSS_TEXT;
     wrap = document.createElement('div');
@@ -380,46 +515,80 @@
     panel.className = 'panel';
     panel.setAttribute('role', 'complementary');
     panel.setAttribute('aria-label', 'Rox Lens');
+
+    const legendRows = (S.FORMATTING_LEGEND_ITEMS || []).map((item) => `<li><strong>${esc(item.label)}</strong>: ${esc(item.desc)}</li>`).join('');
+
     setHTML(panel, `
       <div class="grip" role="separator" aria-orientation="vertical" aria-label="Изменить ширину панели" title="Потяните, чтобы изменить ширину" tabindex="0"
         aria-valuemin="${WIDTH_MIN}" aria-valuemax="${WIDTH_MAX}" aria-valuenow="580"></div>
-      <header><img class="logo" src="${esc(LOGO_URL)}" alt="" width="20" height="20" draggable="false"><span class="brand">Rox Lens</span>
+      <header>
+        <img class="logo" src="${esc(LOGO_URL)}" alt="" width="20" height="20" draggable="false">
+        <span class="brand">Rox Lens</span>
         <span class="host" title="${esc(location.hostname)}">${esc(location.hostname)}</span>
-        <span class="hbtns"><button type="button" class="hbtn" data-act="settings" aria-label="Настройки" title="Настройки (,)">${ICONS.settings}</button><button type="button" class="hbtn" data-act="hide" aria-label="Скрыть панель" title="Скрыть панель (/)">${ICONS.hide}</button></span></header>
+        <span class="subpages-header-badge" title="Собранные подстраницы"></span>
+        <span class="htools">
+          <button type="button" class="hbtn-txt" data-act="legend" title="Легенда стандарта форматирования">? Разметка</button>
+          <button type="button" class="hbtn-txt" data-act="daily" title="Собрать саммари за день в Obsidian">День</button>
+        </span>
+        <span class="hbtns">
+          <button type="button" class="hbtn" data-act="settings" aria-label="Настройки" title="Настройки (,)">${ICONS.settings}</button>
+          <button type="button" class="hbtn" data-act="hide" aria-label="Скрыть панель" title="Скрыть панель (/)">${ICONS.hide}</button>
+        </span>
+      </header>
+      <div class="legend-pop" role="dialog" aria-label="Стандарт форматирования Rox Lens">
+        <h4><span>Стандарт форматирования Rox Lens</span><button type="button" class="hbtn-txt" data-act="legend-close">✕</button></h4>
+        <ul>${legendRows}</ul>
+      </div>
       <div class="list"><div class="empty">
-        <p class="lead">Выделите текст на странице</p>
+        <p class="lead">Выделите текст на странице или задайте вопрос внизу</p>
         <dl class="keys">${EMPTY_KEYS.map(([k, t]) => `<dt><kbd>${esc(k)}</kbd></dt><dd>${esc(t)}</dd>`).join('')}</dl>
         <dl class="legend" aria-label="Обозначения в ответах">
-          <dt><span class="lg-key">важное</span></dt><dd>ключевой фрагмент</dd>
-          <dt><span class="lg-tip">термин</span></dt><dd>термин или аббревиатура: подсказка при наведении</dd>
-          <dt><span class="lg-note">↳</span></dt><dd>заметка на полях</dd>
-          <dt><span class="lg-sw hl-green"></span><span class="lg-sw hl-blue"></span><span class="lg-sw hl-red"></span><span class="lg-sw hl-violet"></span></dt><dd>цветовые метки</dd>
+          <dt><span class="lg-key">важное</span></dt><dd>ключевой тезис / вывод</dd>
+          <dt><span class="lg-tip">термин / АББР</span></dt><dd>пунктир на всех терминах: 3-блочный русский разбор при наведении</dd>
+          <dt><span class="lg-note">↳ правая (30%)</span></dt><dd>синхронизированные заметки и инженерный глоссарий</dd>
+          <dt><span class="lg-sw hl-green"></span><span class="lg-sw hl-blue"></span><span class="lg-sw hl-red"></span><span class="lg-sw hl-violet"></span></dt><dd>факты · определения · риски · следствия</dd>
         </dl>
       </div></div>
-      <div class="ask"><input type="text" placeholder="Спросить дальше… (Enter)" aria-label="Задать уточняющий вопрос" autocomplete="off" spellcheck="false"></div>
-      <footer><span><kbd>/</kbd> скрыть</span><span><kbd>j</kbd><kbd>k</kbd> прокрутка</span><span><kbd>c</kbd> копировать</span>
-        <span><kbd>x</kbd> очистить</span></footer>`);
+      <div class="ask">
+        <div class="ask-pin"><span class="ask-pin-label"></span><button type="button" class="ask-unpin" aria-label="Снять фильтр карточки" title="Снять фильтр и отвечать по всей странице">×</button></div>
+        <input type="text" placeholder="Спросить по всей странице и разделам… (Enter)" aria-label="Задать уточняющий вопрос" autocomplete="off" spellcheck="false">
+      </div>
+      <footer><span><kbd>/</kbd> скрыть</span><span><kbd>j</kbd><kbd>k</kbd> прокрутка</span><span><kbd>c</kbd> копировать</span><span><kbd>x</kbd> очистить</span></footer>`);
+
     panel.addEventListener('mouseenter', () => { overPanel = true; });
     panel.addEventListener('mouseleave', () => { overPanel = false; });
     list = panel.querySelector('.list');
     empty = panel.querySelector('.empty');
     grip = panel.querySelector('.grip');
     askInput = panel.querySelector('.ask input');
-    const hbtns = panel.querySelector('.hbtns');
-    hbtns.addEventListener('mousedown', (e) => { if (e.target.closest('.hbtn')) e.preventDefault(); }); // keep the page selection
-    hbtns.addEventListener('click', (e) => {
-      const act = e.target.closest('.hbtn')?.dataset.act;
+    askPinBar = panel.querySelector('.ask-pin');
+    legendPop = panel.querySelector('.legend-pop');
+
+    panel.querySelector('.ask-unpin').addEventListener('click', () => {
+      setPinnedCard(null);
+    });
+
+    const headerEl = panel.querySelector('header');
+    headerEl.addEventListener('mousedown', (e) => { if (e.target.closest('button')) e.preventDefault(); });
+    headerEl.addEventListener('click', (e) => {
+      const btn = e.target.closest('button[data-act]');
+      if (!btn) return;
+      const act = btn.dataset.act;
       if (act === 'settings') openOptions();
       else if (act === 'hide') show(false);
+      else if (act === 'legend') toggleLegend();
+      else if (act === 'daily') triggerDailySummary();
     });
+    legendPop.querySelector('[data-act="legend-close"]').addEventListener('click', () => toggleLegend(false));
+
     shield = document.createElement('div');
     shield.className = 'shield';
-    // Always-visible indicator: shows Rox Lens is active and which keys work right now.
     pill = document.createElement('button');
     pill.className = 'pill';
     pill.title = 'Rox Lens: нажмите /, чтобы открыть';
-    pill.addEventListener('mousedown', (e) => e.preventDefault()); // keep the page selection
+    pill.addEventListener('mousedown', (e) => e.preventDefault());
     pill.addEventListener('click', () => show(!visible));
+
     chip = document.createElement('div');
     chip.className = 'chip';
     chip.setAttribute('role', 'toolbar');
@@ -427,14 +596,16 @@
     for (const [mode, key, label] of [['quick', 'q', 'TL;DR'], ['adopt', 'w', 'Внедрить'], ['deep', 'd', 'Вглубь'], ['breakdown', 'b', 'Части'], ['mindmap', 'm', 'Карта'], ['save', 's', 'Сохранить']]) {
       const b = document.createElement('button');
       setHTML(b, `<kbd>${key}</kbd>${label}`);
-      b.addEventListener('mousedown', (e) => e.preventDefault()); // keep the page selection
+      b.addEventListener('mousedown', (e) => e.preventDefault());
       b.addEventListener('click', () => { hideChip(); command(mode); });
       chip.appendChild(b);
     }
+
     tipEl = document.createElement('div');
     tipEl.className = 'tip';
     tipEl.id = 'lens-tip';
     tipEl.setAttribute('role', 'tooltip');
+
     wireResize();
     wireAsk();
     wireTips();
@@ -444,16 +615,45 @@
     document.documentElement.appendChild(host);
   }
 
-  // Terms, abbreviations and entities share one fixed tooltip layer so it is not clipped
-  // by the queued cards' scroll container and never changes the card's layout.
+  function toggleLegend(force) {
+    if (!legendPop) return;
+    const on = typeof force === 'boolean' ? force : !legendPop.classList.contains('on');
+    legendPop.classList.toggle('on', on);
+    panel.querySelector('[data-act="legend"]')?.classList.toggle('active', on);
+  }
+
+  async function triggerDailySummary() {
+    toast('Собираю саммари за день…', 2000);
+    try {
+      const res = await chrome.runtime.sendMessage({ type: 'buildDailySummary' });
+      if (res?.ok) toast(`Саммари за ${res.date} сохранено (${res.pagesCount} стр.)`, 3200);
+      else toast(res?.error || 'Не удалось собрать саммари', 3200);
+    } catch { toast(RELOAD_HINT); }
+  }
+
+  // ============ HOVER TOOLTIPS (3-block Russian explanation, hoverable/copyable) ============
+  let tipTimer = 0;
+  let tipHideTimer = 0;
+  let overTip = false;
+
   function hideTip() {
     tipEl?.classList.remove('on');
     if (tipOwner) { tipOwner.removeAttribute('aria-describedby'); tipOwner = null; }
   }
+  const cancelTip = () => {
+    clearTimeout(tipTimer); tipTimer = 0;
+    clearTimeout(tipHideTimer); tipHideTimer = 0;
+    hideTip();
+  };
+  function scheduleHideTip() {
+    clearTimeout(tipTimer); tipTimer = 0;
+    clearTimeout(tipHideTimer);
+    tipHideTimer = setTimeout(() => { if (!overTip) hideTip(); }, 180);
+  }
   function placeTip(el) {
     const r = el.getBoundingClientRect();
-    const w = tipEl.offsetWidth;
-    const h = tipEl.offsetHeight;
+    const w = tipEl.offsetWidth || 300;
+    const h = tipEl.offsetHeight || 120;
     const x = Math.min(Math.max(8, r.left), Math.max(8, innerWidth - w - 8));
     let y = r.bottom + 6;
     if (y + h > innerHeight - 8) y = r.top - h - 6;
@@ -461,29 +661,48 @@
     tipEl.style.top = `${Math.max(8, y)}px`;
   }
   function showTip(el) {
-    const text = el.getAttribute('data-tip');
-    if (!text || !tipEl) return;
+    const rawTip = el.getAttribute('data-tip');
+    if (!rawTip || !tipEl) return;
+    clearTimeout(tipHideTimer);
     if (tipOwner && tipOwner !== el) tipOwner.removeAttribute('aria-describedby');
     tipOwner = el;
     el.setAttribute('aria-describedby', 'lens-tip');
-    tipEl.textContent = text;
+
+    const termTitle = (el.textContent || '').trim();
+    const parsed = S.parseTipBlocks ? S.parseTipBlocks(rawTip) : { plain: rawTip };
+    if (parsed.what || parsed.whyNeed || parsed.whyImportant) {
+      setHTML(tipEl, `
+        <div class="tip-head"><strong>${esc(termTitle)}</strong><button type="button" class="tip-copy">Копировать</button></div>
+        ${parsed.what ? `<div class="tip-block"><b>Что это значит</b><span>${esc(parsed.what)}</span></div>` : ''}
+        ${parsed.whyNeed ? `<div class="tip-block"><b>Нахрена это нужно</b><span>${esc(parsed.whyNeed)}</span></div>` : ''}
+        ${parsed.whyImportant ? `<div class="tip-block"><b>Почему важно</b><span>${esc(parsed.whyImportant)}</span></div>` : ''}
+      `);
+      tipEl.querySelector('.tip-copy')?.addEventListener('click', (e) => {
+        e.stopPropagation();
+        navigator.clipboard.writeText(`${termTitle}\n${rawTip}`).then(() => toast('Термин скопирован'), () => {});
+      });
+    } else {
+      tipEl.textContent = parsed.plain || rawTip;
+    }
+
     tipEl.classList.add('on');
     placeTip(el);
   }
-  let tipTimer = 0;
-  const cancelTip = () => { clearTimeout(tipTimer); tipTimer = 0; hideTip(); };
   function wireTips() {
-    // Hover shows the tip after a short delay; keyboard focus stays instant. One fixed .tip layer.
+    tipEl.addEventListener('mouseenter', () => { overTip = true; clearTimeout(tipHideTimer); });
+    tipEl.addEventListener('mouseleave', () => { overTip = false; scheduleHideTip(); });
     panel.addEventListener('mouseover', (e) => {
       const el = e.target instanceof Element ? e.target.closest('[data-tip]') : null;
-      if (!el || (tipOwner === el && tipEl.classList.contains('on'))) return;
+      if (!el) return;
+      clearTimeout(tipHideTimer);
+      if (tipOwner === el && tipEl.classList.contains('on')) return;
       clearTimeout(tipTimer);
-      tipTimer = setTimeout(() => showTip(el), 250);
+      tipTimer = setTimeout(() => showTip(el), 160);
     });
     panel.addEventListener('mouseout', (e) => {
       const el = e.target instanceof Element ? e.target.closest('[data-tip]') : null;
       const to = e.relatedTarget;
-      if (el && !(to && to.nodeType && el.contains(to))) cancelTip();
+      if (el && !(to && to.nodeType && el.contains(to))) scheduleHideTip();
     });
     panel.addEventListener('focusin', (e) => {
       clearTimeout(tipTimer);
@@ -492,11 +711,12 @@
     });
     panel.addEventListener('focusout', (e) => {
       const el = e.target instanceof Element ? e.target.closest('[data-tip]') : null;
-      if (el) cancelTip();
+      if (el) scheduleHideTip();
     });
     list.addEventListener('scroll', cancelTip, { passive: true });
   }
 
+  // ============ SETTINGS & CHROME ============
   async function applySettings() {
     try {
       const r = await chrome.runtime.sendMessage({ type: 'ui' });
@@ -504,7 +724,7 @@
       Object.assign(ui, r);
       paintUi();
       return r;
-    } catch { return null; /* extension reloaded */ }
+    } catch { return null; }
   }
 
   function paintUi() {
@@ -519,7 +739,7 @@
     wrap.classList.toggle('left', ui.dock === 'left');
   }
 
-  const persistUi = (patch) => { try { chrome.runtime.sendMessage({ type: 'setUi', ...patch }).catch(() => {}); } catch { /* extension reloaded */ } };
+  const persistUi = (patch) => { try { chrome.runtime.sendMessage({ type: 'setUi', ...patch }).catch(() => {}); } catch { /* ignore */ } };
 
   function setWidth(w) {
     ui.width = Math.round(Math.min(WIDTH_MAX, Math.max(WIDTH_MIN, Number(w) || 580)));
@@ -534,7 +754,6 @@
     persistUi({ dock: side });
   }
 
-  // Drag the inner edge to resize. A transparent shield keeps iframes and page text from eating the drag.
   function wireResize() {
     const move = (e) => setWidth(ui.dock === 'left' ? e.clientX - 12 : innerWidth - 12 - e.clientX);
     const up = () => {
@@ -570,7 +789,6 @@
 
   function wireAsk() {
     askInput.addEventListener('keydown', (e) => {
-      // Keystrokes here are text: keep them away from page shortcuts listening on the document.
       e.stopPropagation();
       if (e.isComposing) return;
       if (e.key === 'Enter') { e.preventDefault(); askFollowUp(askInput.value); }
@@ -604,28 +822,49 @@
     const hasSel = !!pageSelection();
     pill.classList.toggle('hide', visible);
     pill.classList.toggle('sel', hasSel);
-    // innerHTML rewrite only: never touch the `ready` class here; show(true) clears it.
     pill.title = pill.classList.contains('ready') ? 'Готова сводка страницы — нажмите, чтобы открыть' : 'Rox Lens: нажмите /, чтобы открыть';
     setHTML(pill, hasSel
       ? `${pillLogo()}q TL;DR · w внедрить · d вглубь · b части · m карта · s сохранить`
       : `${pillLogo()}Rox Lens · / открыть`);
   }
-  // Observable target of the follow-up input: which card the next answer builds on.
-  function refreshAskHint() {
-    if (!askInput) return;
-    const t = cards.includes(activeCard) ? activeCard : cards[0];
-    if (t) activeCard = t;
-    askInput.title = t ? `Отвечаю по карточке: ${MODES[t.mode]?.label || t.mode}` : '';
+
+  function setPinnedCard(card) {
+    pinnedCard = card && cards.includes(card) ? card : null;
+    for (const c of cards) {
+      c.el.querySelector('[data-act="pin-ask"]')?.classList.toggle('active', c === pinnedCard);
+    }
+    refreshAskHint();
   }
 
-  // The open/closed state is shared by all sites, so the overlay stays open when you navigate.
+  function refreshAskHint() {
+    if (!askInput) return;
+    if (pinnedCard && !cards.includes(pinnedCard)) pinnedCard = null;
+    if (pinnedCard) {
+      const label = MODES[pinnedCard.mode]?.label || pinnedCard.mode;
+      askInput.title = `Отвечаю по карточке: ${label}`;
+      askInput.placeholder = `Вопрос по карточке «${label}»… (Enter)`;
+      if (askPinBar) {
+        askPinBar.querySelector('.ask-pin-label').textContent = `Фильтр: «${label}»`;
+        askPinBar.classList.add('on');
+      }
+    } else {
+      const subCount = currentPageBundle?.subpages?.length || 0;
+      askInput.title = subCount
+        ? `Отвечаю по всей странице и ${subCount} подстраницам`
+        : 'Отвечаю по всей странице и сводке';
+      askInput.placeholder = 'Спросить по всей странице и разделам… (Enter)';
+      askPinBar?.classList.remove('on');
+    }
+  }
+
   function show(on = true, persist = true) {
     ensureUI();
     visible = on;
     panel.classList.toggle('on', on);
+    panel.classList.toggle('is-open', on);
     if (on) pill.classList.remove('ready');
     updatePill();
-    if (!on) cancelTip();
+    if (!on) { cancelTip(); toggleLegend(false); }
     if (on) applySettings();
     if (persist) chrome.runtime.sendMessage({ type: 'setOpen', open: on }).catch(() => {});
   }
@@ -639,16 +878,14 @@
     clearTimeout(selTimer);
     clearTimeout(prefetchTimer);
     selTimer = setTimeout(() => { updatePill(); if (!pageSelection()) hideChip(); }, 120);
-    // Once a selection settles, TL;DR starts in the background so q opens instantly.
     prefetchTimer = setTimeout(() => {
       const p = pageSelection();
-      // Only selections the user just made with mouse or keyboard; pages cannot trigger requests.
       if (Date.now() - lastRealInput > 1500) return;
       if (!p || p.text.length < 40 || p.text.length > 8000 || p.text === lastPrefetch) return;
       lastPrefetch = p.text;
       try {
         chrome.runtime.sendMessage({ type: 'prefetch', mode: 'quick', selection: p.text, context: surrounding(p.range), page: pageInfo() });
-      } catch { /* extension reloaded */ }
+      } catch { /* ignore */ }
     }, 450);
   });
 
@@ -663,8 +900,6 @@
     setTimeout(() => { t.classList.remove('on'); setTimeout(() => t.remove(), 250); }, ms);
   }
 
-  // kind: 'highlight' (s on the page), 'snippet' (s in the overlay) or 'card' (a card finished).
-  // With Slack off, explain once per page why nothing was sent; later saves just confirm.
   function slackFeedback(kind) {
     if (ui.slackMode === 'off') {
       if (!slackHintShown) { slackHintShown = true; return toast(SLACK_HINT, 3200); }
@@ -677,33 +912,56 @@
   }
 
   // ============ CARDS ============
-  // Card markdown without the placeholders used for sections that are still pending.
   const cardText = (card) => (card?.text || '').replace(/%%SKEL%%/g, '').replace(/\n{3,}/g, '\n\n').trim();
 
   function setFold(card, on, held) {
+    card.el.classList.toggle('is-folded', on);
     card.el.classList.toggle('old', on);
     card.el.classList.toggle('held', on && held);
     const b = card.el.querySelector('[data-act=fold]');
-    b.setAttribute('aria-pressed', String(on));
-    b.querySelector('span').textContent = on ? 'Развернуть' : 'Свернуть';
+    if (b) {
+      b.setAttribute('aria-pressed', String(on));
+      const sp = b.querySelector('span');
+      if (sp) sp.textContent = on ? 'Развернуть' : 'Свернуть';
+    }
   }
 
   function makeCard(mode, sourceText, highlightId, range) {
     empty.style.display = 'none';
     const el = document.createElement('div');
     el.className = 'card';
-    // The quote is a button only when it can scroll back to text on this page.
     const srcAttrs = range ? ' role="button" tabindex="0" title="Показать на странице"' : '';
-    setHTML(el, `<div class="meta"><b>${esc(MODES[mode].label)}</b><span class="status">думаю…</span></div>
-      <div class="tools" role="toolbar" aria-label="Действия с карточкой">${TOOLS_HTML}</div>
-      ${sourceText ? `<div class="src${mode === 'ask' ? ' q' : ''}"${srcAttrs}>${esc(sourceText)}</div>` : ''}<div class="body cursor${mode === 'mindmap' ? ' mindmap' : ''}"></div><div class="bar"><i></i></div>`);
-    const card = { el, mode, highlightId, range, text: '', port: null, body: el.querySelector('.body'), status: el.querySelector('.status'), bar: el.querySelector('.bar i') };
-    for (const c of cards) if (!c.el.classList.contains('old')) setFold(c, true, false); // older cards fold to a preview; hover to expand
-    el.addEventListener('mousedown', (e) => { if (e.target.closest('.tools button')) e.preventDefault(); activeCard = card; refreshAskHint(); }); // keep the page selection
-    el.addEventListener('focusin', () => { activeCard = card; refreshAskHint(); });
+    setHTML(el, `
+      <div class="rx-card-header">
+        <div class="meta"><b>${esc(MODES[mode].label)}</b><span class="subpages-badge"></span><span class="status">думаю…</span></div>
+        <div class="tools" role="toolbar" aria-label="Действия с карточкой">${TOOLS_HTML}</div>
+        ${sourceText ? `<div class="src${mode === 'ask' ? ' q' : ''}"${srcAttrs}>${esc(sourceText)}</div>` : ''}
+      </div>
+      <div class="rx-card-body body cursor${mode === 'mindmap' ? ' mindmap' : ''}"></div>
+      <div class="bar"><i></i></div>`);
+    const card = {
+      el,
+      mode,
+      highlightId,
+      range,
+      text: '',
+      port: null,
+      header: el.querySelector('.rx-card-header'),
+      body: el.querySelector('.rx-card-body'),
+      status: el.querySelector('.status'),
+      bar: el.querySelector('.bar i'),
+      glossary: [],
+      entities: []
+    };
+    for (const c of cards) if (!c.el.classList.contains('is-folded')) setFold(c, true, false);
+    el.addEventListener('mousedown', (e) => {
+      if (e.target.closest('.tools button')) e.preventDefault();
+      activeCard = card;
+    });
+    el.addEventListener('focusin', () => { activeCard = card; });
     el.addEventListener('click', (e) => {
       const b = e.target.closest('.tools button');
-      if (b) return cardAction(card, b.dataset.act);
+      if (b) { e.stopPropagation(); return cardAction(card, b.dataset.act); }
       if (range && e.target.closest('.src')) reveal(card);
     });
     el.querySelector('.src[role=button]')?.addEventListener('keydown', (e) => {
@@ -715,7 +973,32 @@
     activeCard = card;
     refreshAskHint();
     setFold(card, false, false);
+    if (mode === 'page' && currentPageBundle?.subpages?.length) {
+      updateSubpagesBadges(currentPageBundle.subpages.length, false);
+    }
     return card;
+  }
+
+  async function saveCardToObsidian(card) {
+    const t = cardText(card);
+    if (!t) return toast('Пока нечего сохранять');
+    try {
+      const tldr = (card.parts?.[0] || t).split('\n').find((l) => l.trim() && !/^#/.test(l.trim())) || '';
+      const res = await chrome.runtime.sendMessage({
+        type: 'saveObsidianCard',
+        page: pageInfo(),
+        tldr,
+        sections: card.parts || [],
+        glossary: card.glossary || [],
+        entities: card.entities || currentPageBundle?.entities || [],
+        urls: currentPageBundle?.urls || [],
+        subpages: currentPageBundle?.subpages || [],
+        rawPageMd: currentPageBundle?.mainPage?.markdown || '',
+        fullAnalysisMd: t
+      });
+      if (res?.ok) toast(`Сохранено в Obsidian (${res.relPath})`, 2400);
+      else toast(`Obsidian: ${res?.error || 'ошибка'}`, 3200);
+    } catch { toast(RELOAD_HINT); }
   }
 
   function cardAction(card, act) {
@@ -732,23 +1015,29 @@
         chrome.runtime.sendMessage({ type: 'snippet', text: t, mode: card.mode, parentId: card.highlightId || null, page: pageInfo() });
         toast('Отправлено в Slack');
       } catch { toast(RELOAD_HINT); }
+    } else if (act === 'obsidian') {
+      saveCardToObsidian(card);
+    } else if (act === 'pin-ask') {
+      setPinnedCard(pinnedCard === card ? null : card);
     } else if (act === 'again') {
       const r = card.req;
       if (!r) return;
-      // Finished with failures: retry only those sections; a streaming card or a clean one re-runs all.
       const ok = Array.isArray(card.titles) && card.titles.length;
       const failed = card.done && ok ? (card.failed || []).filter((i) => i >= 0 && i < card.titles.length) : [];
       card.port?.disconnect();
       card.port = null;
-      run(r.mode, r.selection, r.context, r.highlightId, { range: card.range, card: r.card, fresh: true, auto: r.auto, reuse: card, ...(failed.length ? { subset: failed } : {}) });
+      run(r.mode, r.selection, r.context, r.highlightId, {
+        range: card.range, card: r.card, pinnedCard: r.pinnedCard, pageSummary: r.pageSummary,
+        chatHistory: r.chatHistory, bundle: currentPageBundle || r.bundle,
+        fresh: true, auto: r.auto, reuse: card, ...(failed.length ? { subset: failed } : {})
+      });
     } else if (act === 'fold') {
-      setFold(card, !card.el.classList.contains('old'), true);
+      setFold(card, !card.el.classList.contains('is-folded'), true);
     } else if (act === 'close') {
       closeCard(card);
     }
   }
 
-  // Remove one card: stop its stream first, then let the next card take its place.
   function closeCard(card) {
     const hadFocus = card.el.contains(root.activeElement);
     card.port?.disconnect();
@@ -756,15 +1045,15 @@
     const i = cards.indexOf(card);
     if (i >= 0) cards.splice(i, 1);
     if (activeCard === card) activeCard = null;
+    if (pinnedCard === card) setPinnedCard(null);
     refreshAskHint();
     cancelTip();
     card.el.remove();
     if (!cards.length) { empty.style.display = ''; if (hadFocus) askInput.focus(); return; }
-    if (i === 0 && cards[0].el.classList.contains('old')) setFold(cards[0], false, false);
-    if (hadFocus) cards[Math.min(i, cards.length - 1)].el.querySelector('[data-act=close]').focus();
+    if (i === 0 && cards[0].el.classList.contains('is-folded')) setFold(cards[0], false, false);
+    if (hadFocus) cards[Math.min(i, cards.length - 1)].el.querySelector('[data-act=close]')?.focus();
   }
 
-  // Scroll the page back to the text a card was made from and flash it briefly.
   let flashTimer = 0;
   function reveal(card) {
     let r = card.range;
@@ -775,18 +1064,17 @@
     el?.scrollIntoView({ block: 'center', behavior: reduceMotion() ? 'auto' : 'smooth' });
     if (!hasHL) return;
     const h = new Highlight(r);
-    h.priority = 1; // paint over the saved lens-hl yellow
+    h.priority = 1;
     CSS.highlights.set('lens-flash', h);
     clearTimeout(flashTimer);
     flashTimer = setTimeout(() => CSS.highlights.delete('lens-flash'), 900);
   }
 
-  // Lines starting with ">> " leave the main flow and become right-column margin notes.
   function splitNotes(src) {
     const main = [];
     const notes = [];
     let fenced = false;
-    for (const line of src.replace(/\r/g, '').split('\n')) {
+    for (const line of String(src || '').replace(/\r/g, '').split('\n')) {
       if (/^\s*```/.test(line)) fenced = !fenced;
       const m = !fenced && line.match(/^\s*>>\s?(.*)$/);
       if (m) { if (m[1].trim()) notes.push(m[1].trim()); }
@@ -794,6 +1082,7 @@
     }
     return { main: main.join('\n'), notes };
   }
+
   function notesHtml(notes, glossary) {
     if (!notes.length) return '';
     const groups = new Map();
@@ -805,25 +1094,225 @@
       items.map((n) => `<div class="note">${inline(n, glossary)}</div>`).join('')}`).join('');
     return `<section class="notes" aria-label="Заметки"><h5 class="notes-h">Заметки</h5>${body}</section>`;
   }
-  function glossaryHtml(g) {
-    if (!g.size) return '';
-    return `<div class="gloss"><h5>Глоссарий</h5><dl>${[...g.values()].map(({ name, def }) => `<dt>${name}</dt><dd>${def}</dd>`).join('')}</dl></div>`;
+
+  function glossaryHtml(inlineGlossary, streamGlossary = []) {
+    const blocks = [];
+    if (streamGlossary.length) {
+      const cardsHtml = streamGlossary.map((g) => {
+        const pipe = S.formatTipPipe ? S.formatTipPipe(g) : (g.what || '');
+        const kindLabel = g.kind === 'abbr' ? 'АББР' : 'ТЕРМИН';
+        return `<div class="gloss-card">
+          <div class="gc-term"><span class="term" tabindex="0" data-tip="${esc(pipe)}">${esc(g.term)}</span><span class="gc-kind">${kindLabel}</span></div>
+          ${g.what ? `<div class="gc-row"><b>Что это:</b> ${esc(g.what)}</div>` : ''}
+          ${g.whyNeed ? `<div class="gc-row"><b>Нахрена:</b> ${esc(g.whyNeed)}</div>` : ''}
+          ${g.whyImportant ? `<div class="gc-row"><b>Почему важно:</b> ${esc(g.whyImportant)}</div>` : ''}
+        </div>`;
+      }).join('');
+      blocks.push(`<div class="gloss"><h5>Термины и инженерный разбор</h5>${cardsHtml}</div>`);
+    }
+    if (inlineGlossary && inlineGlossary.size) {
+      const existing = new Set(streamGlossary.map((g) => g.term.toLowerCase()));
+      const extra = [...inlineGlossary.values()].filter((g) => !existing.has(g.name.toLowerCase()));
+      if (extra.length) {
+        blocks.push(`<div class="gloss"><h5>Глоссарий</h5><dl>${extra.map(({ name, def }) => `<dt>${name}</dt><dd>${def}</dd>`).join('')}</dl></div>`);
+      }
+    }
+    return blocks.join('');
   }
 
-  // opts: range (page text the card came from), card (previous card text for ask), fresh (bypass cache).
+  // Client-side Auto-Linker: wraps all occurrences of glossary terms & abbreviations across text nodes
+  function applyAutoLinker(container, streamGlossary = [], inlineGlossary = null) {
+    const terms = new Map();
+    for (const g of streamGlossary) {
+      const pipe = S.formatTipPipe ? S.formatTipPipe(g) : (g.what || '');
+      if (g.term && pipe) terms.set(g.term, { term: g.term, kind: g.kind, tip: pipe });
+    }
+    if (inlineGlossary) {
+      for (const g of inlineGlossary.values()) {
+        if (g.name && g.def && !terms.has(g.name)) terms.set(g.name, { term: g.name, kind: g.kind, tip: g.def });
+      }
+    }
+    if (!terms.size || !container) return;
+
+    const sorted = [...terms.values()]
+      .filter((t) => t.term.length >= 2)
+      .sort((a, b) => b.term.length - a.term.length);
+
+    const walker = document.createTreeWalker(container, NodeFilter.SHOW_TEXT, {
+      acceptNode: (n) => {
+        const p = n.parentElement;
+        if (!p || !n.nodeValue?.trim()) return NodeFilter.FILTER_REJECT;
+        if (p.closest('code,pre,a,kbd,button,summary,.term,.abbr,.ent,mark,.rx-entities-urls-spoiler')) return NodeFilter.FILTER_REJECT;
+        return NodeFilter.FILTER_ACCEPT;
+      }
+    });
+
+    const textNodes = [];
+    for (let n = walker.nextNode(); n; n = walker.nextNode()) textNodes.push(n);
+
+    for (const tn of textNodes) {
+      const val = tn.nodeValue;
+      // Find earliest non-overlapping matches
+      const matches = [];
+      for (const item of sorted) {
+        const isShortUpper = item.term.length <= 5 && /^[A-ZА-ЯЁ0-9_-]+$/.test(item.term);
+        const flags = isShortUpper ? 'g' : 'gi';
+        const pat = S.escapeRegex ? S.escapeRegex(item.term) : item.term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        const re = new RegExp(`(?<![\\p{L}\\p{N}_])${pat}(?![\\p{L}\\p{N}_])`, flags + 'u');
+        let m;
+        while ((m = re.exec(val))) {
+          const start = m.index;
+          const end = start + m[0].length;
+          if (!matches.some((x) => !(end <= x.start || start >= x.end))) {
+            matches.push({ start, end, text: m[0], item });
+          }
+        }
+      }
+      if (!matches.length) continue;
+      matches.sort((a, b) => a.start - b.start);
+      const frag = document.createDocumentFragment();
+      let pos = 0;
+      for (const m of matches) {
+        if (m.start > pos) frag.appendChild(document.createTextNode(val.slice(pos, m.start)));
+        const tag = m.item.kind === 'abbr' ? 'abbr' : 'span';
+        const el = document.createElement(tag);
+        el.className = `${m.item.kind === 'abbr' ? 'abbr' : 'term'} rx-autolink`;
+        el.tabIndex = 0;
+        el.setAttribute('data-tip', m.item.tip);
+        el.textContent = m.text;
+        frag.appendChild(el);
+        pos = m.end;
+      }
+      if (pos < val.length) frag.appendChild(document.createTextNode(val.slice(pos)));
+      tn.parentNode.replaceChild(frag, tn);
+    }
+  }
+
+  function enhanceSectionActions(secEl, card) {
+    if (!secEl) return;
+    // Zettelkasten 1-click Obsidian save buttons
+    for (const li of secEl.querySelectorAll('li')) {
+      const text = (li.textContent || '').trim();
+      const zMatch = text.match(/^(?:Заметка:\s*)?[«"]([^»"]+)[»"]\s*[—–-]\s*([\s\S]+)/i) || text.match(/^Заметка:\s*([^—–\n]+)[—–-]\s*([\s\S]+)/i);
+      if (zMatch && !li.querySelector('.rx-zettel-btn')) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'rx-inline-btn rx-zettel-btn';
+        btn.textContent = '→ В отдельную заметку Obsidian';
+        btn.addEventListener('click', async () => {
+          try {
+            const res = await chrome.runtime.sendMessage({
+              type: 'saveAtomicNote',
+              idea: { title: zMatch[1].trim(), body: zMatch[2].trim() },
+              page: pageInfo()
+            });
+            if (res?.ok) toast(`Заметка создана: ${res.relPath}`, 2400);
+            else toast(res?.error || 'Ошибка сохранения заметки');
+          } catch { toast(RELOAD_HINT); }
+        });
+        li.appendChild(btn);
+      }
+    }
+    // 1-click Copy buttons on <pre> blocks (Agent Rules, Twitter/X, Telegram drafts)
+    for (const pre of secEl.querySelectorAll('pre')) {
+      if (pre.nextElementSibling?.classList?.contains('rx-copy-block-btn')) continue;
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'rx-inline-btn rx-copy-block-btn';
+      btn.textContent = 'Копировать блок';
+      btn.addEventListener('click', () => {
+        const code = pre.querySelector('code')?.textContent || pre.textContent || '';
+        navigator.clipboard.writeText(code).then(() => toast('Скопировано'), () => toast('Копирование заблокировано'));
+      });
+      pre.insertAdjacentElement('afterend', btn);
+    }
+  }
+
+  function buildSpoilerHtml(card) {
+    const urls = currentPageBundle?.urls || [];
+    const entities = (card.entities && card.entities.length) ? card.entities : (currentPageBundle?.entities || []);
+    const subpages = currentPageBundle?.subpages || [];
+    const payload = {
+      pageUrl: location.href,
+      extractedAt: new Date().toISOString(),
+      subpages: subpages.map((sp) => ({ url: sp.url, title: sp.title || sp.url })),
+      entities,
+      urls
+    };
+
+    const grouped = new Map();
+    for (const e of entities) {
+      const cat = e.category || 'Прочее';
+      if (!grouped.has(cat)) grouped.set(cat, []);
+      grouped.get(cat).push(e);
+    }
+
+    const entHtml = [...grouped].map(([cat, items]) => `
+      <div><strong>${esc(cat)} (${items.length})</strong>
+      <ul>${items.map((e) => `<li data-eu-item="${esc((e.name + ' ' + (e.context || '')).toLowerCase())}"><strong>${esc(e.name)}</strong>${e.context ? ` — ${esc(e.context)}` : ''}</li>`).join('')}</ul></div>
+    `).join('') || '<p>Сущности будут дополнены по завершении Потока 5…</p>';
+
+    const urlHtml = urls.map((u) => `<li data-eu-item="${esc((u.url + ' ' + u.text + ' ' + u.category).toLowerCase())}"><span>[${esc(u.category)}]</span> <a href="${esc(u.url)}" target="_blank" rel="noopener noreferrer">${esc(u.text || u.url)}</a></li>`).join('');
+
+    return `
+      <summary>Сущности (${entities.length}) и все URL страницы (${urls.length}) — развернуть / JSON</summary>
+      <div class="rx-eu-controls">
+        <input type="search" class="rx-eu-filter" placeholder="Фильтр сущностей и URL…">
+        <button type="button" class="rx-eu-btn" data-eu="copy-urls">Копировать все URL (список)</button>
+        <button type="button" class="rx-eu-btn" data-eu="copy-json">Копировать JSON (Entities + URLs)</button>
+      </div>
+      <div class="rx-eu-list">
+        <div><strong>Сущности (Entities)</strong>${entHtml}</div>
+        <div><strong>Все URL (${urls.length})</strong><ul>${urlHtml || '<li>Ссылок не найдено</li>'}</ul></div>
+      </div>
+      <pre class="rx-eu-json"><code>${esc(JSON.stringify(payload, null, 2))}</code></pre>
+    `;
+  }
+
+  function wireSpoiler(spoilerEl, card) {
+    if (!spoilerEl) return;
+    const filterInput = spoilerEl.querySelector('.rx-eu-filter');
+    filterInput?.addEventListener('input', () => {
+      const q = filterInput.value.trim().toLowerCase();
+      for (const li of spoilerEl.querySelectorAll('[data-eu-item]')) {
+        li.style.display = !q || li.dataset.euItem.includes(q) ? '' : 'none';
+      }
+    });
+    filterInput?.addEventListener('keydown', (e) => e.stopPropagation());
+    spoilerEl.querySelector('[data-eu="copy-urls"]')?.addEventListener('click', () => {
+      const text = (currentPageBundle?.urls || []).map((u) => u.url).join('\n');
+      navigator.clipboard.writeText(text).then(() => toast('URL скопированы'), () => {});
+    });
+    spoilerEl.querySelector('[data-eu="copy-json"]')?.addEventListener('click', () => {
+      const text = spoilerEl.querySelector('.rx-eu-json code')?.textContent || '{}';
+      navigator.clipboard.writeText(text).then(() => toast('JSON скопирован'), () => {});
+    });
+  }
+
+  function refreshCardSpoiler(card) {
+    const existing = card.body.querySelector('.rx-entities-urls-spoiler');
+    const wasOpen = existing?.open;
+    const spoiler = existing || document.createElement('details');
+    spoiler.className = 'rx-entities-urls-spoiler';
+    if (wasOpen) spoiler.open = true;
+    setHTML(spoiler, buildSpoilerHtml(card));
+    wireSpoiler(spoiler, card);
+    if (!existing) card.body.appendChild(spoiler);
+  }
+
   function run(mode, selection, context, highlightId, opts = {}) {
-    // Auto summaries never pop the panel open: open only when already visible.
     const reuse = opts.reuse || null;
     if (reuse) show(true);
     else if (opts.auto) { ensureUI(); if (visible) show(true); }
     else show(true);
+
     const prevSec = reuse ? { titles: reuse.titles, parts: reuse.parts, finished: reuse.finished } : null;
     const subsetIdx = Array.isArray(opts.subset) && opts.subset.length
       ? [...new Set(opts.subset.filter((i) => Number.isInteger(i) && i >= 0))]
       : null;
+
     let card;
     if (reuse) {
-      // Again reuses the same .card element: reset it in place, then stream into it.
       card = reuse;
       card.el.querySelectorAll('.err').forEach((n) => n.remove());
       card.status.textContent = 'думаю…';
@@ -839,76 +1328,151 @@
       setFold(card, false, false);
       card.done = false;
       card.failed = null;
-      card.req = { mode, selection, context, highlightId, card: opts.card, auto: !!opts.auto };
+      card.req = { mode, selection, context, highlightId, card: opts.card, pinnedCard: opts.pinnedCard, pageSummary: opts.pageSummary, chatHistory: opts.chatHistory, bundle: opts.bundle, auto: !!opts.auto };
       activeCard = card;
       refreshAskHint();
     } else {
       card = makeCard(mode, (mode === 'overview' || mode === 'page') && !highlightId ? document.title : selection, highlightId, opts.range || null);
-      card.req = { mode, selection, context, highlightId, card: opts.card, auto: !!opts.auto };
+      card.req = { mode, selection, context, highlightId, card: opts.card, pinnedCard: opts.pinnedCard, pageSummary: opts.pageSummary, chatHistory: opts.chatHistory, bundle: opts.bundle, auto: !!opts.auto };
     }
+
     let frame = 0;
+    let lastPaintAt = 0;
+    let paintTimer = 0;
     let titles = [];
     let parts = [];
     let finished = [];
     let complete = false;
-    // Sections stream in parallel; a pending section shows a placeholder until its first tokens arrive.
+    let scaffoldReady = false;
+    const lastSecSrc = [];
+
     const compose = () => titles.map((t, i) => {
       const head = t ? `## ${t}\n` : '';
       return parts[i] ? head + parts[i] : (finished[i] ? '' : head + '%%SKEL%%');
     }).filter(Boolean).join('\n\n');
-    const selectingInCard = () => { const s = root.getSelection?.(); return !!(s && !s.isCollapsed && s.rangeCount && card.el.contains(s.getRangeAt(0).commonAncestorContainer)); };
-    const paint = () => {
+
+    const selectingInCard = () => {
+      const s = root.getSelection?.();
+      return !!(s && !s.isCollapsed && s.rangeCount && card.el.contains(s.getRangeAt(0).commonAncestorContainer));
+    };
+
+    const ensureScaffold = () => {
+      if (scaffoldReady) return;
+      if (mode === 'page' && titles.length) {
+        const leftSecs = [0, 1, 2, 3].map((i) => `<section class="rx-sec" data-sec="${i}"></section>`).join('');
+        setHTML(card.body, `<div class="cols"><div class="col main">${leftSecs}</div><aside class="col side" aria-label="Термины и заметки"></aside></div>`);
+        refreshCardSpoiler(card);
+      } else {
+        const secs = titles.length
+          ? titles.map((_, i) => `<section class="rx-sec" data-sec="${i}"></section>`).join('')
+          : '<section class="rx-sec" data-sec="0"></section>';
+        setHTML(card.body, `<div class="cols${mode === 'mindmap' ? ' solo' : ''}"><div class="col main">${secs}</div>${mode === 'mindmap' ? '' : '<aside class="col side" aria-label="Пояснения и заметки"></aside>'}</div>`);
+      }
+      scaffoldReady = true;
+    };
+
+    const paintNow = () => {
       frame = 0;
-      if (selectingInCard()) { frame = setTimeout(paint, 250); return; }
+      paintTimer = 0;
+      lastPaintAt = performance.now();
+      if (selectingInCard()) { paintTimer = setTimeout(schedulePaint, 250); return; }
       hideTip();
+      ensureScaffold();
+
       const SKEL = '<span class="skel"></span><span class="skel" style="--sw:70%"></span>';
       const glossary = new Map();
       const notes = [];
       const seenNotes = new Set();
+
       const take = (src, group) => {
         const s = splitNotes(src);
-        // Page summaries have no notes column: keep >> lines as regular list items so nothing is lost.
-        if (mode === 'page') {
-          const extras = [];
-          for (const n of s.notes) {
-            const key = n.replace(/\s+/g, ' ').trim();
-            if (key && !seenNotes.has(key)) { seenNotes.add(key); extras.push(`- ${n.trim()}`); }
-          }
-          return extras.length ? `${s.main}\n${extras.join('\n')}` : s.main;
-        }
         for (const n of s.notes) {
           const key = n.replace(/\s+/g, ' ').trim();
           if (key && !seenNotes.has(key)) { seenNotes.add(key); notes.push({ text: n, group: group || '' }); }
         }
         return s.main;
       };
-      const sec = (i) => {
-        if (titles[i] === undefined) return '';
-        const head = titles[i] ? `<h4>${esc(titles[i])}</h4>` : '';
-        if (!parts[i]) return finished[i] ? head : head + SKEL;
-        return head + md(take(parts[i], titles[i]), glossary);
+
+      const renderSec = (i, rawSrc, title) => {
+        const secEl = card.body.querySelector(`.rx-sec[data-sec="${i}"]`);
+        if (!secEl) return;
+        const head = title ? `<h4>${esc(title)}</h4>` : '';
+        const cleaned = rawSrc ? take(rawSrc, title) : '';
+        const stateKey = `${finished[i]}::${cleaned}`;
+        if (lastSecSrc[i] !== stateKey) {
+          lastSecSrc[i] = stateKey;
+          if (!rawSrc) {
+            setHTML(secEl, finished[i] ? head : head + SKEL);
+          } else {
+            setHTML(secEl, head + md(cleaned, glossary));
+            if (mode === 'page' && (i === 2 || i === 3)) enhanceSectionActions(secEl, card);
+          }
+        } else if (rawSrc) {
+          // Still collect glossary & notes even if section unchanged
+          md(cleaned, glossary);
+        }
       };
-      let main;
-      let side;
+
+      let streamGlossary = card.glossary || [];
       if (mode === 'page' && titles.length) {
-        // Sections 0 and 2 are the main column; the whole of section 1 is the notes column.
-        main = sec(0) + (titles[2] === undefined ? '' : `<div class="more">${sec(2)}</div>`);
-        const right = titles[1] === undefined ? '' : (() => {
-          const head = titles[1] ? `<h4>${esc(titles[1])}</h4>` : '';
-          return !parts[1] ? (finished[1] ? head : head + SKEL) : head + md(take(parts[1], titles[1]), glossary);
-        })();
-        side = right + notesHtml(notes, glossary) + glossaryHtml(glossary);
+        for (const i of [0, 1, 2, 3]) {
+          if (titles[i] !== undefined) renderSec(i, parts[i], titles[i]);
+        }
+        const parsed4 = S.parseGlossaryAndEntities ? S.parseGlossaryAndEntities(parts[4] || '') : { glossary: [], entities: [] };
+        if (parsed4.glossary?.length) {
+          streamGlossary = parsed4.glossary;
+          card.glossary = streamGlossary;
+        }
+        if (parsed4.entities?.length) {
+          card.entities = S.mergeEntities ? S.mergeEntities(currentPageBundle?.entities || [], parsed4.entities) : parsed4.entities;
+        }
+      } else if (titles.length) {
+        for (let i = 0; i < titles.length; i++) renderSec(i, parts[i], titles[i]);
       } else {
-        main = titles.length ? titles.map((_, i) => sec(i)).join('') : md(take(card.text, MODES[mode]?.label || ''), glossary);
-        side = notesHtml(notes, glossary) + glossaryHtml(glossary);
+        renderSec(0, card.text, '');
       }
-      // An empty notes column would waste 30% of the card. Mind maps use the full width at once;
-      // other cards settle into one column when the stream ends, so text does not jump mid-answer.
-      const solo = !side && (complete || mode === 'mindmap');
-      const sideHtml = solo ? '' : `<aside class="col side" aria-label="Пояснения и заметки">${side}</aside>`;
-      setHTML(card.body, `<div class="cols${solo ? ' solo' : ''}"><div class="col main">${main}</div>${sideHtml}</div>`);
-      if (titles.length) card.bar.style.width = `${Math.max(6, (100 * finished.filter(Boolean).length) / titles.length)}%`;
+
+      const sideEl = card.body.querySelector('.col.side');
+      const colsEl = card.body.querySelector('.cols');
+      const sideContent = notesHtml(notes, glossary) + glossaryHtml(glossary, streamGlossary);
+
+      if (mode === 'page') {
+        if (sideEl) {
+          const placeholder = !sideContent && !complete
+            ? '<div class="gloss"><h5>Термины и инженерный разбор</h5><span class="skel"></span><span class="skel" style="--sw:75%"></span></div>'
+            : '';
+          setHTML(sideEl, sideContent || placeholder);
+        }
+        if (complete && !sideContent && colsEl) {
+          colsEl.classList.add('solo');
+          sideEl?.remove();
+        }
+        if (streamGlossary.length || glossary.size) {
+          const mainCol = card.body.querySelector('.col.main');
+          applyAutoLinker(mainCol, streamGlossary, glossary);
+        }
+      } else {
+        const solo = !sideContent && (complete || mode === 'mindmap');
+        if (colsEl) colsEl.classList.toggle('solo', solo);
+        if (solo) sideEl?.remove();
+        else if (sideEl) setHTML(sideEl, sideContent);
+      }
+
+      if (titles.length && card.bar) {
+        card.bar.style.width = `${Math.max(6, (100 * finished.filter(Boolean).length) / titles.length)}%`;
+      }
     };
+
+    const schedulePaint = () => {
+      if (frame || paintTimer) return;
+      const elapsed = performance.now() - lastPaintAt;
+      if (elapsed >= 65) {
+        frame = requestAnimationFrame(paintNow);
+      } else {
+        paintTimer = setTimeout(() => { frame = requestAnimationFrame(paintNow); }, Math.max(16, 65 - elapsed));
+      }
+    };
+
     let port;
     try { port = chrome.runtime.connect({ name: 'lens-llm' }); } catch {
       card.status.textContent = 'ошибка';
@@ -918,32 +1482,28 @@
     }
     card.port = port;
     const t0 = performance.now();
+
     port.onMessage.addListener((m) => {
       if (m.type === 'start') {
         titles = m.titles;
-        // Partial retry: keep the good sections, stream only the failed subset fresh.
         const sub = subsetIdx?.length ? subsetIdx.filter((i) => i < titles.length) : null;
         parts = titles.map((_, i) => (sub && !sub.includes(i) ? (prevSec?.parts?.[i] || '') : ''));
         finished = titles.map((_, i) => !!(sub && !sub.includes(i)));
         card.titles = titles; card.parts = parts; card.finished = finished;
         card.status.textContent = titles.length > 1 ? `0/${titles.length}…` : 'думаю…';
-        paint();
+        paintNow();
       } else if (m.type === 'delta' || m.type === 'section') {
         parts[m.section] = m.text;
         if (m.type === 'section') finished[m.section] = true;
         card.text = compose();
         const n = finished.filter(Boolean).length;
         card.status.textContent = titles.length > 1 ? `пишу ${n}/${titles.length}…` : 'пишу…';
-        if (!frame) frame = requestAnimationFrame(paint);
+        schedulePaint();
       } else if (m.type === 'done') {
-        // A new done clears the previous error line; it returns only if sections fail again.
         card.el.querySelectorAll('.err').forEach((n) => n.remove());
-        // Keep per-section structure (needed for the two-column page summary).
         if (m.sections && m.titles) {
           titles = m.titles;
           if (subsetIdx?.length) {
-            // Background returns FULL-length sections ('' for unstarted): merge the retried
-            // slots over the kept ones so copy/Slack/ask-context see the whole card.
             const prevParts = prevSec?.parts || [];
             parts = titles.map((_, i) => (subsetIdx.includes(i) ? (m.sections[i] || prevParts[i] || '') : (prevParts[i] || '')));
             finished = titles.map((_, i) => (subsetIdx.includes(i) ? !m.errors?.[i] : !!prevSec?.finished?.[i]));
@@ -954,24 +1514,50 @@
             card.text = m.text;
           }
         } else titles = [];
+
+        if (m.glossary?.length) card.glossary = m.glossary;
+        if (m.entities?.length) card.entities = m.entities;
         complete = true;
         if (frame) cancelAnimationFrame(frame);
-        paint();
+        if (paintTimer) clearTimeout(paintTimer);
+        lastSecSrc.length = 0; // force clean final render + autolink
+        paintNow();
+        if (mode === 'page') refreshCardSpoiler(card);
+
+        if (mode === 'page') latestPageSummaryText = card.text;
+        if (mode === 'ask') {
+          tabChatHistory.push({ role: 'user', text: selection });
+          tabChatHistory.push({ role: 'assistant', text: card.text });
+        }
+
         const failed = (m.errors || []).map((e, i) => (e ? i : -1)).filter((i) => i >= 0);
         card.failed = failed;
-        for (const i of failed) if (finished[i] !== undefined) finished[i] = false; // failed sections stay retryable via subset
+        for (const i of failed) if (finished[i] !== undefined) finished[i] = false;
         card.titles = titles; card.parts = parts; card.finished = finished;
         if (failed.length) {
           const names = failed.map((i) => titles[i] || `раздел ${i + 1}`).join(', ');
-          card.body.insertAdjacentHTML('beforeend', `<p class="err">Не удалось: ${esc(names)}. Нажмите «Заново».</p>`);
+          const errP = document.createElement('p');
+          errP.className = 'err';
+          errP.textContent = `Не удалось: ${names}. Нажмите «Заново».`;
+          card.body.appendChild(errP);
         }
         card.body.classList.remove('cursor');
         card.el.querySelector('.bar')?.remove();
         card.status.textContent = m.cached ? 'из кэша' : `${((performance.now() - t0) / 1000).toFixed(1)}s`;
         card.done = true;
-        port.disconnect();
+        if (mode === 'page' && ui.obsidianEnabled !== false && !subsetIdx?.length) {
+          setTimeout(() => { if (card.port === port) { port.disconnect(); card.port = null; } }, 4000);
+        } else {
+          port.disconnect();
+        }
         if (!opts.auto) slackFeedback('card');
         else if (!visible) { pill.classList.add('ready'); updatePill(); }
+      } else if (m.type === 'obsidianSaved') {
+        if (m.ok) {
+          const st = card.status.textContent;
+          if (!st.includes('Obsidian')) card.status.textContent = `${st} · Obsidian ✓`;
+        }
+        if (card.port === port) { port.disconnect(); card.port = null; }
       } else if (m.type === 'error') {
         card.body.classList.remove('cursor');
         card.status.textContent = 'ошибка';
@@ -981,26 +1567,46 @@
       }
     });
     port.onDisconnect.addListener(() => { if (card.port === port) card.port = null; });
-    port.postMessage({ type: 'run', mode, selection, context, card: opts.card, page: pageInfo(), highlightId, fresh: !!opts.fresh, ...(subsetIdx?.length ? { subset: subsetIdx } : {}), noSlack: !!opts.auto });
+    port.postMessage({
+      type: 'run',
+      mode,
+      selection,
+      context,
+      card: opts.card,
+      pinnedCard: !!opts.pinnedCard,
+      pageSummary: opts.pageSummary,
+      chatHistory: opts.chatHistory,
+      bundle: opts.bundle || currentPageBundle,
+      page: pageInfo(),
+      highlightId,
+      fresh: !!opts.fresh,
+      ...(subsetIdx?.length ? { subset: subsetIdx } : {}),
+      noSlack: !!opts.auto
+    });
   }
 
-  // Follow-up question: answered from the newest card plus the start of the page.
   function askFollowUp(raw) {
     const q = raw.trim();
     if (!q) return;
-    const prev = cards.includes(activeCard) ? activeCard : cards[0];
     askInput.value = '';
-    run('ask', q.slice(0, 2000), pageText().slice(0, ASK_PAGE_MAX), prev?.highlightId || null, { card: cardText(prev) });
+    const bundle = currentPageBundle || { mainPage: { url: location.href, title: document.title, markdown: pageText() }, subpages: [], urls: [], entities: [] };
+    run('ask', q.slice(0, 4000), bundle.mainPage.markdown, pinnedCard?.highlightId || null, {
+      card: pinnedCard ? cardText(pinnedCard) : '',
+      pinnedCard: !!pinnedCard,
+      pageSummary: latestPageSummaryText,
+      chatHistory: [...tabChatHistory],
+      bundle
+    });
   }
 
   // ============ SELECTION & HIGHLIGHTS ============
   let lastPointer = null;
   window.addEventListener('mousedown', (e) => { if (e.isTrusted) lastPointer = null; }, true);
   window.addEventListener('mousemove', (e) => { if (e.buttons) lastPointer = { x: e.clientX, y: e.clientY, t: Date.now() }; }, { passive: true, capture: true });
-  window.addEventListener('keydown', (e) => { if (e.shiftKey) lastPointer = null; }, true); // keyboard selection
+  window.addEventListener('keydown', (e) => { if (e.shiftKey) lastPointer = null; }, true);
+
   function clampToPanelEdge(sel, range) {
     if (!host || !visible || !lastPointer || Date.now() - (lastPointer.t || 0) > 1500) return range;
-    // Chrome extends a drag that ends over the overlay to the last text of the page; detect it by where the drag ended.
     const edge = panel.getBoundingClientRect();
     const overPanelEnd = lastPointer.x >= edge.left && lastPointer.x <= edge.right && lastPointer.y >= edge.top && lastPointer.y <= edge.bottom;
     const endsOutside = host.contains(range.endContainer) || range.endContainer === document.documentElement || !document.body.contains(range.endContainer);
@@ -1022,7 +1628,6 @@
     if (!sel || !sel.rangeCount || sel.isCollapsed) return null;
     const range = clampToPanelEdge(sel, sel.getRangeAt(0));
     if (host && host.contains(range.commonAncestorContainer)) return null;
-    // sel.toString() keeps line breaks between list items ("reuse.\nVoice"), range.toString() does not.
     let text = sel.toString().replace(/\n{3,}/g, '\n\n').trim();
     if (text.length > MAX_SEL) text = text.slice(0, MAX_SEL);
     const raw = range.toString().trim().slice(0, MAX_SEL);
@@ -1043,13 +1648,14 @@
     let n = range.commonAncestorContainer;
     if (n.nodeType === 3) n = n.parentElement;
     const block = n.closest('p,li,td,blockquote,pre,section,article,div') || n;
-    const t = (block.innerText || '').replace(/\s+\n/g, '\n').trim();
-    return t.length > 8000 ? t.slice(0, 8000) : t;
+    const t = (block.textContent || '').replace(/\s+\n/g, '\n').trim();
+    return t.length > 16000 ? t.slice(0, 16000) : t;
   }
 
   function pageText() {
+    if (EXT.extractFullPageMarkdown) return EXT.extractFullPageMarkdown(document, location.href);
     const el = document.querySelector('article') || document.querySelector('main,[role=main]') || document.body;
-    return (el.innerText || '').replace(/\n{3,}/g, '\n\n').trim().slice(0, 400000); // background trims to the configured max context
+    return (el?.textContent || '').replace(/\n{3,}/g, '\n\n').trim();
   }
 
   async function saveHighlight(range, text, mode, raw = text) {
@@ -1057,24 +1663,19 @@
     pageHL?.add(range);
     restored.add(id);
     try {
-      // Await the reply: background enqueues the highlight before it answers, so the AI card
-      // cannot reach Slack ahead of the highlight it replies to.
       await chrome.runtime.sendMessage({ type: 'highlight', key: pageKey(), id, text, raw, mode, page: pageInfo() });
     } catch { toast(RELOAD_HINT); }
     return id;
   }
 
-  // Re-color saved highlights by finding their text again (no DOM changes).
-  // Every exact occurrence is scored by rare-word overlap in the surrounding
-  // context (200 chars each side, excluding the match itself); best wins, ties go first.
   function findRange(text) {
+    if (!document.body || !text) return null;
     const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT, {
       acceptNode: (n) => (n.parentElement && !n.parentElement.closest('script,style,noscript,textarea,lens-overlay') ? 1 : 2)
     });
     const nodes = [];
     let full = '';
     for (let n = walker.nextNode(); n; n = walker.nextNode()) { nodes.push([n, full.length]); full += n.data; }
-    if (!text) return null;
     const starts = [];
     for (let i = full.indexOf(text); i >= 0; i = full.indexOf(text, i + 1)) starts.push(i);
     if (!starts.length) return null;
@@ -1104,8 +1705,6 @@
 
   let restoreObserver = null;
   let restoreDebounce = 0;
-  // Bounded re-restore for late DOM (SPA, lazy content): childList+subtree on body,
-  // 800ms debounce, hard stop after 30s or when nothing remains unrestored.
   function armRestoreWatch() {
     if (restoreObserver || !document.body) return;
     restoreObserver = new MutationObserver(() => {
@@ -1125,7 +1724,6 @@
       const r = findRange(h.raw || h.text);
       if (r) { pageHL.add(r); restored.add(h.id); }
     }
-    // Only watch when something is still unrestored after a scheduled pass.
     if (items.some((h) => !restored.has(h.id))) armRestoreWatch();
     else if (restoreObserver) { restoreObserver.disconnect(); restoreObserver = null; }
   }
@@ -1133,27 +1731,54 @@
   setTimeout(restore, 1500);
   setTimeout(restore, 5000);
 
-  ensureUI();
-  applySettings().then((r) => { if (r?.autoSummary) scheduleAutoSummary(); });
+  // ============ SPA STABILIZATION & AUTO SUMMARY ============
+  function waitForDomStable(debounceMs = 450, maxWaitMs = 1800) {
+    return new Promise((resolve) => {
+      if (!document.body) return resolve();
+      let debTimer = 0;
+      let obs = null;
+      const finish = () => {
+        clearTimeout(debTimer);
+        clearTimeout(maxTimer);
+        obs?.disconnect();
+        resolve();
+      };
+      const maxTimer = setTimeout(finish, maxWaitMs);
+      debTimer = setTimeout(finish, debounceMs);
+      obs = new MutationObserver((muts) => {
+        if (muts.every((m) => host && host.contains(m.target))) return;
+        clearTimeout(debTimer);
+        debTimer = setTimeout(finish, debounceMs);
+      });
+      obs.observe(document.body, { childList: true, subtree: true, characterData: true });
+    });
+  }
 
-  // Automatic page summary (pzdrk-style): opens the panel with a two-column TL;DR on pages with real text.
   const SKIP_HOSTS = /(^|\.)(mail\.google|docs\.google|calendar\.google|meet\.google|drive\.google|app\.slack|web\.whatsapp|web\.telegram|figma)\.com$/;
   let autoDoneFor = '';
   function eligibleForSummary() {
     if (SKIP_HOSTS.test(location.hostname)) return false;
     if (/[?&](q|query|search)=/.test(location.search) && /search|google|bing|duckduckgo|yandex/.test(location.href)) return false;
     if (document.querySelector('input[type=password]')) return false;
-    return pageText().length >= 1500;
+    const len = currentPageBundle?.mainPage?.markdown?.length || pageText().length;
+    return len >= 1500;
   }
-  function scheduleAutoSummary() {
-    const go = () => {
-      if (autoDoneFor === location.href || document.visibilityState !== 'visible' || !eligibleForSummary()) return;
+
+  async function initPageFlow({ waitStable = true } = {}) {
+    if (waitStable) await waitForDomStable(350, 1400);
+    const bundle = await refreshPageBundle({ crawl: true });
+    if (ui.autoSummary && autoDoneFor !== location.href && document.visibilityState === 'visible' && eligibleForSummary()) {
       autoDoneFor = location.href;
-      run('page', pageText().slice(0, AUTO_MAX), '', null, { auto: true });
-    };
-    if (document.visibilityState === 'visible') setTimeout(go, 900);
-    else document.addEventListener('visibilitychange', function once() { if (document.visibilityState === 'visible') { document.removeEventListener('visibilitychange', once); setTimeout(go, 600); } });
+      run('page', bundle.mainPage.markdown, '', null, { auto: true, bundle });
+    }
   }
+
+  ensureUI();
+  applySettings().then((r) => {
+    if (r?.overlayOpen && !visible) show(true, false);
+    if (r) refreshAskHint();
+    initPageFlow({ waitStable: false });
+  });
 
   // ============ ACTIONS ============
   async function command(mode) {
@@ -1165,10 +1790,13 @@
       if (!p) return;
       await saveHighlight(p.range, p.text, 'save', p.raw);
       p.sel.removeAllRanges();
-      await applySettings(); // Slack settings may have changed in another tab
+      await applySettings();
       return slackFeedback('highlight');
     }
-    if (mode === 'overview' && !p) return run('overview', pageText(), '', null);
+    if (mode === 'overview' && !p) {
+      const bundle = currentPageBundle || (await extractAndCacheMainPage());
+      return run('overview', bundle.mainPage.markdown, '', null, { bundle });
+    }
     if (!p) return;
     const ctx = surrounding(p.range);
     p.sel.removeAllRanges();
@@ -1195,21 +1823,19 @@
     snipHL?.clear();
     empty.style.display = '';
     activeCard = null;
+    setPinnedCard(null);
     refreshAskHint();
   }
 
   // ============ KEYBOARD ============
   function isTyping(e) {
     let t = e.composedPath()[0];
-    // Our shadow root is closed, so for this window listener the path stops at the host; ask the root instead.
     if (host && t === host) t = root.activeElement || t;
     if (!(t instanceof Element)) return false;
     if (t.closest('input,textarea,select,[contenteditable=""],[contenteditable="true"],[contenteditable="plaintext-only"],[role=textbox],[role=combobox],[role=searchbox],.cm-editor,.monaco-editor,[data-slate-editor=true]')) return true;
     return !!document.activeElement?.isContentEditable;
   }
 
-  // Latin letters use e.key (correct on Dvorak/Colemak); other scripts fall back to the
-  // physical key (e.code), so "й" on the Russian layout still acts as q.
   function keyId(e) {
     if (/^[a-z]$/i.test(e.key)) return 'Key' + e.key.toUpperCase();
     if (e.key === ',') return 'Comma';
@@ -1219,7 +1845,7 @@
   }
 
   window.addEventListener('keydown', (e) => {
-    if (!e.isTrusted) return; // pages cannot press Rox Lens keys for the user
+    if (!e.isTrusted) return;
     if (e.ctrlKey || e.metaKey || e.altKey || e.repeat || isTyping(e)) return;
     const stop = () => { e.preventDefault(); e.stopImmediatePropagation(); };
     if (e.key === '/' || (e.code === 'Slash' && !e.shiftKey && !/^[a-z]$/i.test(e.key))) { stop(); return show(!visible); }
@@ -1231,8 +1857,6 @@
     if (k === 'KeyS' && hasSel && (visible || !ui.keysRequirePanel)) { stop(); return command('save'); }
     const mode = KEY_TO_MODE[k];
     if (mode && (hasSel || (mode === 'overview' && visible)) && (visible || !ui.keysRequirePanel)) { stop(); return command(mode); }
-    // j/k/c/x/,/[/] only while the pointer is over the panel, so site shortcuts
-    // (Gmail j/k, YouTube j/k, X/Twitter j/k) keep working with the overlay open.
     if (!visible || hasSel || !overPanel) return;
     if (k === 'KeyJ') { stop(); list.scrollBy({ top: 120 }); }
     else if (k === 'KeyK') { stop(); list.scrollBy({ top: -120 }); }
@@ -1243,16 +1867,22 @@
     else if (k === 'BracketRight') { stop(); setDock('right'); }
   }, true);
 
-  // Single-page apps change the URL without reloading: re-apply saved highlights.
+  // SPA navigation watcher (popstate, hashchange, and main-world pushState/replaceState detection)
   let lastUrl = location.href;
-  setInterval(() => {
+  function handleRouteChange() {
     if (location.href === lastUrl) return;
     lastUrl = location.href;
+    tabChatHistory = [];
+    latestPageSummaryText = '';
     pageHL?.clear();
     restored.clear();
-    slackHintShown = false; // "once per page" restarts on a new route
+    slackHintShown = false;
     setTimeout(restore, 800);
-  }, 1000);
+    initPageFlow({ waitStable: true });
+  }
+  window.addEventListener('popstate', handleRouteChange);
+  window.addEventListener('hashchange', handleRouteChange);
+  setInterval(handleRouteChange, 400);
 
   chrome.runtime.onMessage.addListener((msg) => {
     if (msg.type === 'toggle') show(!visible);
