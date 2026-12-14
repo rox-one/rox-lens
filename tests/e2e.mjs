@@ -106,6 +106,44 @@ const server = http.createServer((req, res) => {
       res.setHeader('Content-Type', 'text/html');
       return res.end(`<html><head><title>Docs API</title></head><body><main><h1>API</h1><p>API_SUBPAGE_TOKEN exposes REST PUT endpoints and JSON export formats.</p></main></body></html>`);
     }
+    if (u.pathname === '/slow-docs/intro') {
+      const para = '<p>Delayed subpage race verification article discussing distributed consensus and deterministic replay across subpages. </p>';
+      res.setHeader('Content-Type', 'text/html');
+      return res.end(`<html><head><title>Slow Docs Intro</title></head><body>
+        <nav aria-label="Slow docs sidebar">
+          <a href="/slow-docs/intro">Intro</a>
+          <a href="/slow-docs/arch">Slow Arch</a>
+          <a href="/slow-docs/api">Slow API</a>
+        </nav>
+        <main><h1>Slow Docs</h1>${para.repeat(18)}</main>
+      </body></html>`);
+    }
+    if (u.pathname === '/slow-docs/arch') {
+      await new Promise((r) => setTimeout(r, 300));
+      res.setHeader('Content-Type', 'text/html');
+      return res.end(`<html><head><title>Slow Arch</title></head><body><main><h1>Slow Arch</h1><p>SLOW_ARCH_TOKEN delayed architecture specification content.</p></main></body></html>`);
+    }
+    if (u.pathname === '/slow-docs/api') {
+      await new Promise((r) => setTimeout(r, 300));
+      res.setHeader('Content-Type', 'text/html');
+      return res.end(`<html><head><title>Slow API</title></head><body><main><h1>Slow API</h1><p>SLOW_API_TOKEN delayed API specification content.</p></main></body></html>`);
+    }
+    if (u.pathname === '/slow-ov/intro') {
+      const para = '<p>Overview subpage race verification article testing keyboard shortcut wait before overview synthesis. </p>';
+      res.setHeader('Content-Type', 'text/html');
+      return res.end(`<html><head><title>Slow Overview</title></head><body>
+        <nav aria-label="Overview sidebar">
+          <a href="/slow-ov/intro">Intro</a>
+          <a href="/slow-ov/arch">Arch</a>
+        </nav>
+        <main><h1>Slow Overview</h1>${para.repeat(6)}</main>
+      </body></html>`);
+    }
+    if (u.pathname === '/slow-ov/arch') {
+      await new Promise((r) => setTimeout(r, 350));
+      res.setHeader('Content-Type', 'text/html');
+      return res.end(`<html><head><title>Slow Overview Arch</title></head><body><main><h1>Arch</h1><p>SLOW_OV_ARCH_TOKEN overview subpage content.</p></main></body></html>`);
+    }
     if (u.pathname === '/longpage') {
       const chunkText = '<p>Long technical specification paragraph about distributed consensus, Raft leader election, WAL snapshots, and memory compaction. </p>';
       res.setHeader('Content-Type', 'text/html');
@@ -229,6 +267,9 @@ try {
     prefill.crawlingSection && prefill.formattingGuide && prefill.exportAuditBtn && prefill.buildDailyBtn &&
     prefill.copySymlinkBtn && prefill.symlinkCmd.includes('ln -s ~/Downloads/RoxLens-Obsidian'),
     JSON.stringify({ symlink: prefill.symlinkHint, copyBtn: prefill.copySymlinkBtn, cmd: prefill.symlinkCmd }));
+  check('options page is Russian and has an overlay-section save button',
+    prefill.lang === 'ru' && /Панель/.test(prefill.overlay) && prefill.saveOverlay,
+    `${prefill.lang} heading=${prefill.overlay} save=${prefill.saveOverlay}`);
 
   await sw.evaluate((base) => chrome.storage.local.set({
     settings: {
@@ -272,7 +313,7 @@ try {
   const pageClicks1 = await page.evaluate(() => window.__pageBtnClicks || 0);
   check('UI pointer-events: hidden overlay does not block clicks on underlying page buttons', pageClicks1 === 1, `clicks=${pageClicks1}`);
 
-  // 2. Full-page extractor captures closed <details>, hidden tabpanel, code language, table, and stores 100% in IDB
+  // 2. Full-page extractor captures closed <details>, hidden tabpanel, code language, table, and stores 100% in IDB (extension origin ONLY)
   const extractedPage = await isolated(`RoxLensExtractor.extractFullPageMarkdown(document, location.href)`);
   const idbSavedPage = await sw.evaluate(async (url) => (await RoxLensIDB.getPage(url))?.markdown || '', `${BASE}/page`);
   check('full-page extraction captures closed <details>, hidden tabpanel, TS code block and GFM table into IDB',
@@ -280,6 +321,12 @@ try {
     extractedPage.includes('```ts') && extractedPage.includes('| Metric | Value |') &&
     idbSavedPage.includes('HIDDEN_DETAIL_XYZ'),
     `len=${extractedPage.length} idbLen=${idbSavedPage.length}`);
+
+  const pageIdbNames = await page.evaluate(async () => (await indexedDB.databases()).map((d) => d.name));
+  const swIdbNames = await sw.evaluate(async () => (await indexedDB.databases()).map((d) => d.name));
+  check('IDB origin isolation: RoxLensDB exists ONLY in chrome-extension:// origin, NOT on web page origin',
+    !pageIdbNames.includes('RoxLensDB') && swIdbNames.includes('RoxLensDB'),
+    JSON.stringify({ pageIdbNames, swIdbNames }));
 
   // 3. q on page selection
   await page.evaluate(() => { const p = document.getElementById('p').firstChild; getSelection().setBaseAndExtent(p, 0, p, 47); });
@@ -331,6 +378,14 @@ try {
     layout.strong > 0 && layout.em > 0 && layout.u > 0 && layout.code > 0 && layout.green > 0 && layout.key > 0);
   check('tooltip carriers: term, abbr and entity', layout.term > 0 && layout.abbr > 0 && layout.ent > 0);
 
+  const chromeBits = await shadow(`(() => ({ foot: r.querySelector('footer').textContent, keys: r.querySelector('.keys').textContent,
+    radius: getComputedStyle(r.querySelector('.card .meta b')).borderRadius, kbd: getComputedStyle(r.querySelector('.keys kbd')).fontSize }))()`);
+  check('footer stays compact while the keys list documents settings and docking',
+    !/настройки/.test(chromeBits.foot) && !/влево/.test(chromeBits.foot) && /настройки/.test(chromeBits.keys) && /влево\/вправо/.test(chromeBits.keys),
+    `foot=${chromeBits.foot.slice(0, 60)} keys=${chromeBits.keys.slice(0, 80)}`);
+  check('meta label is a 999px pill; keys kbd set at 12px',
+    chromeBits.radius === '999px' && chromeBits.kbd === '12px', `radius=${chromeBits.radius} kbd=${chromeBits.kbd}`);
+
   // 5. Card fold (.is-folded): hides .rx-card-body cleanly and keeps toolbar 100% clickable
   const foldBtn = await center('.card .tools [data-act=fold]');
   await page.mouse.click(foldBtn.x, foldBtn.y);
@@ -369,15 +424,24 @@ try {
     head.brand === 'Rox Lens' && head.host === '127.0.0.1' && head.btns.join('|') === 'Настройки|Скрыть панель', JSON.stringify(head));
   const logoOk = await waitFor(() => shadow(`(() => { const i = r.querySelector('header img.logo'); const p = r.querySelector('.pill img.logo');
     return !!i && i.src.startsWith('chrome-extension://') && i.complete && i.naturalWidth > 0 && !!p && p.src === i.src; })()`), 3000);
-  check('logo <img> loads from extension URL', logoOk);
+  const logo = await shadow(`(() => { const i = r.querySelector('header img.logo'); const cs = getComputedStyle(i); return { natural: i.naturalWidth, w: cs.width, radius: cs.borderRadius }; })()`);
+  check('logo <img> is a chrome-extension:// URL that loads (naturalWidth>0), 20px, radius 5px',
+    logoOk && logo.natural === 64 && logo.w === '20px' && logo.radius === '5px', JSON.stringify(logo));
   const fontMain = await waitFor(() => page.evaluate(() => document.fonts.check('300 16px "Rox Inter"') &&
     [...document.fonts].some((f) => f.family.replace(/["']/g, '') === 'Rox Inter' && f.status === 'loaded')), 4000);
-  check('Rox Inter font loaded', fontMain);
+  const fontUse = await shadow(`(() => { const cs = getComputedStyle(r.querySelector('.panel')); return { family: cs.fontFamily, weight: cs.fontWeight }; })()`);
+  check('document.fonts has a loaded "Rox Inter" face and the overlay uses it at 300',
+    fontMain && /^"?'?Rox Inter/.test(fontUse.family) && fontUse.weight === '300', JSON.stringify(fontUse));
   check('q runs 4 parallel section requests with unified formatting guide',
-    llmCalls.length === 4 && llmCalls.every((c) => /СТАНДАРТ ФОРМАТИРОВАНИЯ/.test(c.messages[0].content) && /Пиши только на языке: русский/.test(c.messages[0].content)));
+    llmCalls.length === 4 && llmCalls.every((c) => /СТАНДАРТ ФОРМАТИРОВАНИЯ/.test(c.messages[0].content) && /Пиши только на языке: русский/.test(c.messages[0].content)) && /ТОЛЬКО раздел[^]*«TL;DR»/.test(llmCalls[0].messages[0].content));
+  check('selection + context sent',
+    /<selected_text>\nCaching stores frequently used data in fast mem\n<\/selected_text>/.test(llmCalls[0]?.messages[1].content || '') &&
+    /<surrounding_text>\nCaching stores/.test(llmCalls[0]?.messages[1].content || ''),
+    (llmCalls[0]?.messages[1].content || '').slice(0, 180).replace(/\n/g, ' | '));
 
   await waitFor(() => hooks.length >= 2);
   check('slack: highlight then overlay', hooks[0]?.text?.startsWith('Highlight') && hooks[1]?.text?.startsWith('TL;DR'));
+  check('slack mrkdwn conversion', /\*TL;DR\*/.test(JSON.stringify(hooks[1]?.blocks)) && /• Redis/.test(JSON.stringify(hooks[1]?.blocks)));
 
   // s inside overlay
   await isolated(`(() => { const li = r.querySelector('.body li').firstChild; getSelection().setBaseAndExtent(li, 0, li, 5); return true; })()`);
@@ -421,10 +485,13 @@ try {
   await page.evaluate(() => { const p = document.getElementById('p').firstChild; getSelection().setBaseAndExtent(p, 48, p, 80); });
   await trustedKey('й', 'KeyQ', 81);
   check('works on Russian layout (code KeyQ)', await waitFor(() => llmCalls.length === 10));
+  const expected8 = ['Highlight: Caching', 'TL;DR: Caching', 'Saved: Redis', 'Highlight: Caching', 'TL;DR: Caching', 'Обзор', 'Highlight: ry so', 'TL;DR: ry so'];
   const drained = await waitFor(() => hooks.length >= 8, 15000);
-  check('slack outbox drains all 8 messages', drained);
+  const inOrder = hooks.length === expected8.length && expected8.every((p, i) => hooks[i].text.startsWith(p));
+  check('slack outbox drains all 8 messages', drained && inOrder, JSON.stringify(hooks.map((h) => h.text.slice(0, 20))));
+  check('outbox empty', await waitFor(() => sw.evaluate(async () => (await chrome.storage.local.get('outbox')).outbox?.length === 0), 5000));
 
-  // Gear opens options#overlay
+  // Gear opens options#overlay at top with save button
   let optTab = null;
   try {
     const opened = ctx.waitForEvent('page', { timeout: 5000 });
@@ -433,30 +500,86 @@ try {
     optTab = await opened;
     await optTab.waitForLoadState('domcontentloaded');
   } catch { optTab = null; }
-  check('gear opens options at #overlay', !!optTab && optTab.url().endsWith('options.html#overlay'));
+  const anchorOk = !!optTab && optTab.url().endsWith('options.html#overlay');
+  const anchorState = optTab ? await optTab.evaluate(() => ({
+    top: document.getElementById('overlay')?.getBoundingClientRect().top ?? -1,
+    lang: document.documentElement.lang,
+    save: !!document.getElementById('saveOverlay')
+  })) : { top: -1, lang: '', save: false };
+  check('gear opens options at #overlay with the panel save button',
+    anchorOk && anchorState.lang === 'ru' && anchorState.save && anchorState.top >= 0 && anchorState.top < 200,
+    optTab ? `${optTab.url()} top=${Math.round(anchorState.top)}` : 'no tab');
   if (optTab) await optTab.close();
 
-  // Again in place + partial retry
+  // B: Again regenerates the newest card in place (+4 fresh calls)
   const callsB = llmCalls.length;
   const cardsB = await shadow(`r.querySelectorAll('.card').length`);
+  await isolated(`(r.querySelector('.card').dataset.t = 'again', true)`);
   const againBtn = await center('.card .tools [data-act=again]');
   await page.mouse.click(againBtn.x, againBtn.y);
   const againOk = await waitFor(async () => llmCalls.length === callsB + 4 && (await shadow(`r.querySelectorAll('.card').length`)) === cardsB && (await newestDone()));
-  check('Again reuses card in place (+4 calls)', againOk);
+  const againState = await shadow(`({ status: r.querySelector('.card .status').textContent, mark: r.querySelector('.card').dataset.t })`);
+  check('B: Again reuses the same card in place with 4 fresh (uncached) LLM calls',
+    againOk && againState.mark === 'again' && againState.status !== 'из кэша',
+    `calls +${llmCalls.length - callsB}, status=${againState.status}, same=${againState.mark === 'again'}`);
 
+  // Partial failure & per-section retry
   await fetch(`${BASE}/fail?scope=${encodeURIComponent('ТОЛЬКО раздел «Где пригодится»')}`);
   const callsP = llmCalls.length;
   await page.evaluate(() => { const p = document.getElementById('p').firstChild; getSelection().setBaseAndExtent(p, 0, p, p.length); });
   await page.keyboard.press('q');
   const partialOk = await waitFor(async () => llmCalls.length === callsP + 4 && (await newestDone()));
+  const partialState = await shadow(`(() => { const c = r.querySelector('.card'); return { status: c.querySelector('.status').textContent,
+    err: c.querySelector('.err')?.textContent || '', heads: [...c.querySelectorAll('.body h4')].map((h) => h.textContent),
+    hasSecRetry: !!c.querySelector('[data-sec-retry]') }; })()`);
+  check('partial: one failed section still finishes the card, error names Где пригодится (+4 calls)',
+    partialOk && partialState.status !== 'из кэша' && /Где пригодится/.test(partialState.err) && partialState.hasSecRetry &&
+    partialState.heads.filter((h) => ['TL;DR', 'Что это значит', 'Примеры', 'Где пригодится'].includes(h)).length === 4,
+    `status=${partialState.status} secRetry=${partialState.hasSecRetry} err=${partialState.err.slice(0, 60)}`);
+
   await fetch(`${BASE}/fail?off=1`);
   const callsR = llmCalls.length;
   const retryBtn = await center('.card .tools [data-act=again]');
   await page.mouse.click(retryBtn.x, retryBtn.y);
   const retryOk = await waitFor(async () => llmCalls.length === callsR + 1 && (await newestDone()));
-  check('partial retry retries exactly failed section (+1 call)', partialOk && retryOk);
+  const retriedState = await shadow(`(() => { const c = r.querySelector('.card'); return { err: !!c.querySelector('.err'),
+    heads: [...c.querySelectorAll('.body h4')].map((h) => h.textContent) }; })()`);
+  check('partial: Again retries exactly the failed section (+1 call), error gone, 4 heads',
+    retryOk && !retriedState.err && retriedState.heads.filter((h) => ['TL;DR', 'Что это значит', 'Примеры', 'Где пригодится'].includes(h)).length === 4,
+    `calls +${llmCalls.length - callsR} heads=${retriedState.heads.join('|')}`);
 
-  // Resize + [ / ] dock + theme
+  // C: follow-up question + Escape clears & blurs without closing panel
+  const callsC = llmCalls.length;
+  await isolated(`(r.querySelector('.ask input').focus(), true)`);
+  await page.keyboard.type('Is a quick TTL safe?');
+  await page.keyboard.press('Enter');
+  const askSent = await waitFor(() => llmCalls.length === callsC + 1, 8000);
+  const askMsg = llmCalls.at(-1)?.messages?.[1]?.content || '';
+  await waitFor(newestDone, 8000);
+  const askLabel = await shadow(`r.querySelector('.card .meta b').textContent`);
+  const askCleared = await shadow(`r.querySelector('.ask input').value === ''`);
+  await page.keyboard.type('draft');
+  await page.keyboard.press('Escape');
+  const escOk = await shadow(`r.querySelector('.ask input').value === '' && r.activeElement === null && r.querySelector('.panel').classList.contains('on')`);
+  check('C: follow-up Enter makes an Ответ card with question and context + Escape blurs ask',
+    askSent && askLabel === 'Ответ' && askCleared && escOk &&
+    /<question>\nIs a quick TTL safe\?\n<\/question>/.test(askMsg) && /<page_bundle>/.test(askMsg) && /Caching stores/.test(askMsg),
+    `label=${askLabel} esc=${escOk}`);
+
+  // G: quote click and Enter flash lens-flash, cleared after 900 ms
+  await isolated(`(r.querySelector('.card .src[role=button]').scrollIntoView({block:'center',behavior:'instant'}), true)`);
+  await page.waitForTimeout(100);
+  const srcBtn = await center('.card .src[role=button]');
+  await page.mouse.click(srcBtn.x, srcBtn.y);
+  const flashOn = await waitFor(() => page.evaluate(() => CSS.highlights.has('lens-flash')), 500);
+  const flashOff = await waitFor(() => page.evaluate(() => !CSS.highlights.has('lens-flash')), 2000);
+  await isolated(`(r.querySelector('.card .src[role=button]').focus(), true)`);
+  await page.keyboard.press('Enter');
+  const flashKey = await waitFor(() => page.evaluate(() => CSS.highlights.has('lens-flash')), 500);
+  await isolated(`(r.activeElement?.blur(), true)`);
+  check('G: quote click and Enter flash lens-flash, cleared after 900 ms', flashOn && flashOff && flashKey, `on=${flashOn} off=${flashOff} enter=${flashKey}`);
+
+  // Resize + persist + [ / ] dock + theme light + type sizes + narrow stacking + header hide button
   const startW = await shadow(`Math.round(r.querySelector('.panel').getBoundingClientRect().width)`);
   const g = await center('.grip');
   await page.mouse.move(g.x, g.y);
@@ -464,17 +587,105 @@ try {
   await page.mouse.move(g.x - 100, g.y, { steps: 5 });
   await page.mouse.up();
   const shown = await shadow(`Math.round(r.querySelector('.panel').getBoundingClientRect().width)`);
-  check('drag resizes panel', shown >= startW + 85 && shown <= startW + 115, `start=${startW} shown=${shown}`);
+  const widthSaved = await waitFor(async () => (await storedSettings()).width === shown, 3000);
+  const stAfterResize = await storedSettings();
+  check('D: drag resizes and setUi persists width',
+    widthSaved && shown >= startW + 85 && shown <= startW + 115 && stAfterResize.baseUrl === `${BASE}/v1`,
+    `start=${startW} panel=${shown} stored=${stAfterResize.width}`);
 
   const mid = await center('.panel');
   await page.mouse.move(mid.x, mid.y);
   await page.keyboard.press('[');
-  const docked = await waitFor(async () => (await storedSettings()).dock === 'left', 3000);
+  const docked = await waitFor(async () => (await storedSettings()).dock === 'left' && (await shadow(`r.querySelector('.lens').classList.contains('left') && r.querySelector('.panel').getBoundingClientRect().left < 20`)), 3000);
   const mid2 = await center('.panel');
   await page.mouse.move(mid2.x, mid2.y);
   await page.keyboard.press(']');
   const back = await waitFor(async () => (await storedSettings()).dock === 'right', 3000);
-  check('[ docks left, ] docks right', docked && back);
+  check('D: [ docks left, ] docks right, both persisted', docked && back);
+
+  await sw.evaluate(async () => { const { settings } = await chrome.storage.local.get('settings'); await chrome.storage.local.set({ settings: { ...settings, theme: 'light' } }); });
+  await page.keyboard.press('/');
+  await page.keyboard.press('/');
+  const light = await waitFor(() => shadow(`r.querySelector('.lens').classList.contains('t-light') && getComputedStyle(r.querySelector('.panel')).color === 'rgb(29, 29, 34)'`), 3000);
+  check('A: theme light applies light tokens', light);
+
+  const setSizes = async (mainPt, sidePt) => {
+    await sw.evaluate(async ({ mainPt: m, sidePt: s }) => {
+      const { settings } = await chrome.storage.local.get('settings');
+      await chrome.storage.local.set({ settings: { ...settings, mainPt: m, sidePt: s } });
+    }, { mainPt, sidePt });
+    await page.keyboard.press('/');
+    await page.keyboard.press('/');
+  };
+  await setSizes(11, 7);
+  const scaled = await waitFor(() => shadow(`Math.abs(parseFloat(getComputedStyle(r.querySelector('.card .body')).fontSize) - 14.6667) < 0.05 && Math.abs(parseFloat(getComputedStyle(r.querySelector('.card .side')).fontSize) - 9.33333) < 0.05`), 3000);
+  check('type size settings scale main and notes', scaled);
+  await setSizes(10, 8);
+  const sizeBack = await waitFor(() => shadow(`Math.abs(parseFloat(getComputedStyle(r.querySelector('.card .body')).fontSize) - 13.3333) < 0.05 && Math.abs(parseFloat(getComputedStyle(r.querySelector('.card .side')).fontSize) - 10.6667) < 0.05`), 3000);
+  check('type sizes return to 10pt/8pt', sizeBack);
+
+  const setWidth = async (w) => {
+    await sw.evaluate(async (width) => {
+      const { settings } = await chrome.storage.local.get('settings');
+      await chrome.storage.local.set({ settings: { ...settings, width } });
+    }, w);
+    await page.keyboard.press('/');
+    await page.keyboard.press('/');
+  };
+  await setWidth(480);
+  const stacked = await waitFor(() => shadow(`(() => { const c = r.querySelector('.card .cols'); const s = r.querySelector('.card .side'); if (!c || !s) return false; const tracks = getComputedStyle(c).gridTemplateColumns.split(' ').filter(Boolean); return tracks.length === 1 && getComputedStyle(s).marginTop === '10px'; })()`), 3000);
+  check('narrow panel stacks .cols to one track with 10px side margin', stacked);
+  await setWidth(580);
+  await waitFor(() => shadow(`getComputedStyle(r.querySelector('.card .cols')).gridTemplateColumns.split(' ').filter(Boolean).length === 2`), 3000);
+
+  const hideBtn = await center('.hbtn[data-act=hide]');
+  await page.mouse.click(hideBtn.x, hideBtn.y);
+  const hiddenByBtn = await waitFor(async () => !(await shadow(`r.querySelector('.panel').classList.contains('on')`)), 2000);
+  await page.keyboard.press('/');
+  const reshown = await waitFor(() => shadow(`r.querySelector('.panel').classList.contains('on')`), 2000);
+  check('header hide button hides the panel, / shows it again', hiddenByBtn && reshown);
+
+  // E: automatic page summary on /article (>=1500 chars) with sendAutoSummaries: false -> badges pill, opens on click, no Slack message
+  await page.keyboard.press('/');
+  const hiddenBeforeArticle = await waitFor(async () => !(await shadow(`r.querySelector('.panel').classList.contains('on')`)), 2000);
+  await waitFor(() => sw.evaluate(async () => (await chrome.storage.local.get('outbox')).outbox?.length === 0), 15000);
+  await sw.evaluate(async () => {
+    const { settings } = await chrome.storage.local.get('settings');
+    await chrome.storage.local.set({ settings: { ...settings, obsidianEnabled: false, sendAutoSummaries: false, theme: 'auto' } });
+  });
+  await page.waitForTimeout(200);
+  const callsE = llmCalls.length;
+  const hooksE = hooks.length;
+  await page.goto(`${BASE}/article`);
+  const badgeOk = await waitFor(() => shadow(`r && !r.querySelector('.panel').classList.contains('on') && r.querySelector('.pill').classList.contains('ready') && [...r.querySelectorAll('.card')].some((c) => c.querySelector('.meta b')?.textContent === 'Сводка страницы')`), 10000);
+  const pillArticleBtn = await center('.pill');
+  await page.mouse.click(pillArticleBtn.x, pillArticleBtn.y);
+  const openedByBadge = await waitFor(() => shadow(`r.querySelector('.panel').classList.contains('on')`), 3000);
+  const articleDone = await waitFor(newestDone, 10000);
+  await page.waitForTimeout(800);
+  check('E: >=1500-char article badges pill when closed; click opens Сводка страницы, +5 calls, no Slack when sendAutoSummaries=false',
+    hiddenBeforeArticle && badgeOk && openedByBadge && articleDone && llmCalls.length === callsE + 5 && hooks.length === hooksE,
+    `calls +${llmCalls.length - callsE} hooks +${hooks.length - hooksE}`);
+
+  // P2-1: Again on auto summary retries locally (+5 calls, hooks unchanged)
+  const callsA = llmCalls.length;
+  const hooksA = hooks.length;
+  const againAuto = await center('.card .tools [data-act=again]');
+  await page.mouse.click(againAuto.x, againAuto.y);
+  const autoAgainOk = await waitFor(async () => llmCalls.length === callsA + 5 && (await newestDone()), 15000);
+  check('P2-1: Again on the auto summary retries (+5 calls, hooks unchanged)',
+    autoAgainOk && hooks.length === hooksA, `calls +${llmCalls.length - callsA}`);
+
+  // Card ✕ removes the card and returns empty state with formatting legend
+  const cardsBeforeClose = await shadow(`r.querySelectorAll('.card').length`);
+  const xBtn = await center('.card .tools [data-act=close]');
+  await page.mouse.click(xBtn.x, xBtn.y);
+  const cardClosed = await waitFor(() => shadow(`r.querySelectorAll('.card').length === ${cardsBeforeClose - 1}`), 2000);
+  const emptyBack = await shadow(`getComputedStyle(r.querySelector('.empty')).display !== 'none'`);
+  check('card ✕ removes the card and the empty state returns', cardsBeforeClose === 1 && cardClosed && emptyBack);
+  const emptyLegend = await shadow(`(() => { const l = r.querySelector('.empty .legend'); return l ? l.textContent.replace(/\\s+/g, ' ') : ''; })()`);
+  check('empty state explains marks, notes and tooltips',
+    /важное/.test(emptyLegend) && /термин/.test(emptyLegend) && /инженерный глоссарий/.test(emptyLegend), emptyLegend);
 
   // ---- NEW v0.6.0 INTEGRATION FLOWS ----
   // A: Subpage Crawler + 5-Stream Page Summary + 3-Block Russian Hover + Auto-Linker + Spoiler + Obsidian REST + Zero-Truncated Slack + Audit Log
@@ -594,7 +805,16 @@ try {
     /Заметки на полях/.test(pageNoteWrite.body) &&
     /Что это:/.test(pageNoteWrite.body) &&
     /ARCH_SUBPAGE_TOKEN/.test(pageNoteWrite.body),
-    `note=${pageNoteWrite?.path}`);
+    JSON.stringify({
+      note: pageNoteWrite?.path, dom: !!domainIdxWrite, day: !!dailyIdxWrite,
+      vc: /visit_count: 1/.test(pageNoteWrite?.body || ''),
+      abs: /> \[!abstract\]/.test(pageNoteWrite?.body || ''),
+      q: /> \[!question\]/.test(pageNoteWrite?.body || ''),
+      fn: /SSE\^\[Что это:/.test(pageNoteWrite?.body || ''),
+      noRawGt: !/^> >>/m.test(pageNoteWrite?.body || ''),
+      mn: /Заметки на полях/.test(pageNoteWrite?.body || ''),
+      sub: /ARCH_SUBPAGE_TOKEN/.test(pageNoteWrite?.body || '')
+    }));
 
   // Re-save / revisit same page on same day increments visit_count: 2 at same relPath
   const obsRevisitBefore = obsidianWrites.length;
@@ -678,11 +898,43 @@ try {
   }, 5000);
   check('SPA history.pushState route change detected and re-extracted to IDB', spaUpdated);
 
-  // D: Service worker unit checks (zero truncation chunking, Bot threading + File Upload API + Fallback, Obsidian downloads data URL, IDB outbox blobs)
+  // C2: Delayed subpage crawl waits cleanly before autoSummary & before manual `o` overview
+  const callsSlowAuto = llmCalls.length;
+  await page.goto(`${BASE}/slow-docs/intro`);
+  await waitFor(() => llmCalls.length >= callsSlowAuto + 5, 10000);
+  const slowAutoCalls = llmCalls.slice(callsSlowAuto, callsSlowAuto + 5);
+  check('crawlSubpages race: autoSummary waits for 300ms delayed subpages before starting 5 streams',
+    slowAutoCalls.some((c) => c.messages[1].content.includes('SLOW_ARCH_TOKEN') && c.messages[1].content.includes('SLOW_API_TOKEN')),
+    `hasArch=${slowAutoCalls.some((c) => c.messages[1].content.includes('SLOW_ARCH_TOKEN'))}`);
+
+  // Press `o` immediately after /slow-ov/intro loads (350ms subpage still in flight)
+  await sw.evaluate(async () => {
+    const { settings } = await chrome.storage.local.get('settings');
+    await chrome.storage.local.set({ settings: { ...settings, autoSummary: false }, overlayOpen: true });
+  });
+  const callsSlowOv = llmCalls.length;
+  await page.goto(`${BASE}/slow-ov/intro`);
+  await waitFor(() => shadow(`r && r.querySelector('.panel.on')`), 4000);
+  await page.evaluate(() => getSelection().removeAllRanges());
+  await page.keyboard.press('o');
+  await waitFor(() => llmCalls.length >= callsSlowOv + 2, 10000);
+  const slowOvCalls = llmCalls.slice(callsSlowOv, callsSlowOv + 2);
+  check('crawlSubpages race: `o` overview waits for in-flight delayed subpages and includes them in <page_bundle>',
+    slowOvCalls.some((c) => c.messages[1].content.includes('SLOW_OV_ARCH_TOKEN')),
+    `calls=+${slowOvCalls.length}`);
+  await sw.evaluate(async () => {
+    const { settings } = await chrome.storage.local.get('settings');
+    await chrome.storage.local.set({ settings: { ...settings, autoSummary: true } });
+  });
+
+  // D: Service worker unit checks (zero truncation chunking, Bot threading + File Upload API + Fallback, Obsidian >1.5MB split, v0.5.0 core checks)
   const swChecks = await sw.evaluate(async (base) => {
     const cleanRes = [
       cleanSection('## Главное\nBody', 'Главное'),
       cleanSection('**Главное:**\nBody', 'Главное'),
+      cleanSection('Главное:\nBody', 'Главное'),
+      cleanSection('Выяснилось:\n- a', 'Что делать и что выяснилось'),
+      cleanSection('Глав:\nBody', 'Главное'),
       cleanSection('plain body', 'Главное')
     ];
     const mrOut = mdToMrkdwn('**жирно** и *оговорка*, ++опр++, [[hl:red|риск]], ==ключ==, `код`');
@@ -692,7 +944,66 @@ try {
       source: 's', page: { url: 'http://e/', title: 't' }
     });
     const dlUrl = RoxLensObsidian.buildDownloadUrl('# Привет Obsidian\nТест');
-    const k1 = await cacheKey(await getSettings(), { mode: 'quick', selection: 'abc', context: 'ctx', page: { url: 'http://x/' } });
+
+    const s = await getSettings();
+    const selText = 'текст '.repeat(200);
+    const bmScope = {
+      page0: buildMessages(s, { mode: 'page', selection: selText, page: { title: 'T', url: 'http://example.com/' } }, 0)[0].content,
+      page1: buildMessages(s, { mode: 'page', selection: selText, page: { title: 'T', url: 'http://example.com/' } }, 1)[0].content,
+      ask: buildMessages(s, { mode: 'ask', selection: 'вопрос?', card: 'карточка', context: 'страница' }, 0)[0].content,
+      ovSub: buildMessages(s, { mode: 'overview', selection: 'main', context: '', bundle: { mainPage: { title: 'T', url: 'http://example.com/', markdown: 'main' }, subpages: [{ url: 'http://example.com/sub', title: 'Sub', markdown: 'SUB_OV_CTX' }] }, page: { title: 'T', url: 'http://example.com/' } }, 0)[1].content
+    };
+
+    const ckReq = { mode: 'quick', selection: 'sel', context: 'ctx', page: { url: 'http://x/', title: 'T' } };
+    const k1 = await cacheKey(s, ckReq);
+    const k2 = await cacheKey(s, ckReq);
+    const kT = await cacheKey({ ...s, temperature: Number(s.temperature) + 1 }, ckReq);
+    const kC = await cacheKey(s, { ...ckReq, context: 'other' });
+
+    await chrome.storage.local.set({ outbox: [{ kind: 'highlight', highlightId: 'p1', text: 'h', page: {}, qid: 'q1', attempts: 0, nextAt: 0, at: Date.now() }], outboxDead: [] });
+    const deferRes = await deliver({ kind: 'overlay', mode: 'quick', text: 't', source: 's', page: {}, parentId: 'p1' }, { slackMode: 'bot', slackToken: 'x', slackChannel: 'C', threadReplies: true });
+    await chrome.storage.local.set({ outbox: [] });
+    const fatalRes = await deliver({ kind: 'overlay', mode: 'quick', text: 't', source: 's', page: {}, parentId: 'gone-xyz' }, { slackMode: 'bot', slackToken: 'x', slackChannel: 'C', threadReplies: true });
+
+    // Large >1.5 MB Obsidian downloads split (.source.md single + .source.part1..2 multi-part)
+    const origDownload = chrome.downloads.download;
+    const capturedDownloads = [];
+    const decodeDl = (url) => {
+      const b64 = url.split(',')[1] || '';
+      const bin = atob(b64);
+      const bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+      return new TextDecoder().decode(bytes);
+    };
+    let singleSplitRes = null;
+    let multiSplitRes = null;
+    const singleFiles = [];
+    const multiFiles = [];
+    try {
+      chrome.downloads.download = (opts, cb) => {
+        const txt = decodeDl(opts.url);
+        capturedDownloads.push({ filename: opts.filename, bytes: RoxLensObsidian.utf8ByteLength(txt), text: txt });
+        cb?.(capturedDownloads.length);
+      };
+      const line = 'Large Obsidian raw line with Cyrillic Кириллица token BIG_SRC_TOKEN.\n';
+      // ~1.495 MB rawPageMd + ~12 KB analysis -> combined note > 1.50 MB while single rawArchive <= 1.50 MB => single .source.md
+      const mediumHuge = line.repeat(Math.ceil(1_495_000 / RoxLensObsidian.utf8ByteLength(line)));
+      singleSplitRes = await RoxLensObsidian.savePageToObsidian(
+        { obsidianEnabled: true, obsidianMode: 'downloads', obsidianSubfolder: 'RoxLens-Test', obsidianMaxInlineBytes: 1_500_000 },
+        { url: 'http://huge.example.org/single', title: 'Single Huge', rawPageMd: mediumHuge, fullAnalysisMd: '## Главное\n' + 'Анализ данных '.repeat(600) }
+      );
+      singleFiles.push(...capturedDownloads.splice(0));
+
+      // ~2.2 MB rawPageMd -> rawArchive itself > 1.50 MB in downloads mode => .source.part1.md, .source.part2.md
+      const ultraHuge = (line.repeat(Math.ceil(2_200_000 / RoxLensObsidian.utf8ByteLength(line)))) + '\nFINAL_PART_MARKER_999';
+      multiSplitRes = await RoxLensObsidian.savePageToObsidian(
+        { obsidianEnabled: true, obsidianMode: 'downloads', obsidianSubfolder: 'RoxLens-Test', obsidianMaxInlineBytes: 1_500_000 },
+        { url: 'http://huge.example.org/multi', title: 'Multi Huge', rawPageMd: ultraHuge, fullAnalysisMd: '## Главное\n==Ок==' }
+      );
+      multiFiles.push(...capturedDownloads.splice(0));
+    } finally {
+      chrome.downloads.download = origDownload;
+    }
 
     // Bot mode multi-part threading + File Upload API
     const botRes = await deliver({
@@ -702,7 +1013,29 @@ try {
       fullMarkdown: '# Full Bot Markdown\nARCH_SUBPAGE_TOKEN'
     }, { slackMode: 'bot', slackApiBase: `${base}/slack-api`, slackToken: 'xoxb-test', slackChannel: 'C123', sendFullContentToSlack: true, threadReplies: true });
 
-    return { cleanRes, mrOut, partCount: hugePayloads.length, hasTrunc: JSON.stringify(hugePayloads).includes('truncated'), part1Text: hugePayloads[0]?.text, dlUrl, k1, botRes };
+    const singleMain = singleFiles.find((f) => /single\.md$/.test(f.filename));
+    const singleSource = singleFiles.find((f) => /\.source\.md$/.test(f.filename));
+    const multiMain = multiFiles.find((f) => /multi\.md$/.test(f.filename));
+    const multiParts = multiFiles.filter((f) => /\.source\.part\d+\.md$/.test(f.filename));
+
+    return {
+      cleanRes, mrOut,
+      partCount: hugePayloads.length, hasTrunc: JSON.stringify(hugePayloads).includes('truncated'), part1Text: hugePayloads[0]?.text,
+      dlUrl, bmScope, ckRes: { k1, k2, kT, kC }, deferRes, fatalRes, botRes,
+      singleSplit: {
+        res: singleSplitRes,
+        mainUnderLimit: singleMain ? singleMain.bytes < 1_500_000 : false,
+        hasWikiLink: singleMain ? /\[\[[^|\]]+\.source\|Полный исходный архив страницы\]\]/.test(singleMain.text) : false,
+        sourceHasToken: singleSource ? singleSource.text.includes('BIG_SRC_TOKEN') : false
+      },
+      multiSplit: {
+        res: multiSplitRes,
+        partsCount: multiParts.length,
+        allUnderLimit: multiFiles.every((f) => f.bytes <= 1_500_000),
+        hasPartLinks: multiMain ? /\.source\.part1\|Полный исходный архив страницы \(часть 1\//.test(multiMain.text) : false,
+        tailPreserved: multiParts.some((f) => f.text.includes('FINAL_PART_MARKER_999'))
+      }
+    };
   }, BASE);
   // Test fallback to thread chunks when File Upload API fails
   failSlackFileUpload = true;
@@ -724,21 +1057,39 @@ try {
     swChecks.botRes?.ok && botFallbackRes?.ok && hasThreadedPart2 && botUploads.length >= 1 && !!botUploads[0].payload.thread_ts && hasFallbackChunkInThread,
     JSON.stringify({ msgs: botMsgs.length, uploads: botUploads.length, threaded2: hasThreadedPart2, fallback: hasFallbackChunkInThread }));
 
+  check('sw Obsidian >1.5MB safety splits single .source.md with [[...source|Полный исходный архив страницы]] and multi-part .source.partN.md within limit',
+    swChecks.singleSplit.res?.sourceFiles?.length === 1 && swChecks.singleSplit.mainUnderLimit && swChecks.singleSplit.hasWikiLink && swChecks.singleSplit.sourceHasToken &&
+    swChecks.multiSplit.partsCount >= 2 && swChecks.multiSplit.allUnderLimit && swChecks.multiSplit.hasPartLinks && swChecks.multiSplit.tailPreserved,
+    JSON.stringify({ s: swChecks.singleSplit, m: { parts: swChecks.multiSplit.partsCount, ok: swChecks.multiSplit.allUnderLimit, tail: swChecks.multiSplit.tailPreserved } }));
+
   check('sw zero-truncation buildPayloads splits huge overlays into [Часть 1/N]..[Часть N/N] with zero truncation',
     swChecks.partCount >= 2 && !swChecks.hasTrunc && /\[Часть 1\/\d+\]/.test(swChecks.part1Text),
     `parts=${swChecks.partCount} title=${swChecks.part1Text}`);
   check('sw Obsidian download URL generates valid UTF-8 base64 markdown data URL',
-    swChecks.dlUrl.startsWith('data:text/markdown;charset=utf-8;base64,') && swChecks.k1.startsWith('c:'),
-    swChecks.dlUrl.slice(0, 48));
-  check('sw cleanSection & mdToMrkdwn golden checks pass',
-    swChecks.cleanRes[0] === 'Body' && swChecks.cleanRes[1] === 'Body' && swChecks.cleanRes[2] === 'plain body' &&
-    swChecks.mrOut.includes('*жирно*') && swChecks.mrOut.includes('⚠️ *риск*'));
+    swChecks.dlUrl.startsWith('data:text/markdown;charset=utf-8;base64,'));
+  check('sw cleanSection strips repeated titles (6 cases) and keeps real body',
+    swChecks.cleanRes[0] === 'Body' && swChecks.cleanRes[1] === 'Body' && swChecks.cleanRes[2] === 'Body' &&
+    /- a/.test(swChecks.cleanRes[3]) && /Body/.test(swChecks.cleanRes[4]) && swChecks.cleanRes[5] === 'plain body',
+    JSON.stringify(swChecks.cleanRes));
+  check('sw mdToMrkdwn golden converts bold, italic, red highlight and key',
+    swChecks.mrOut.includes('*жирно*') && swChecks.mrOut.includes('_оговорка_') &&
+    swChecks.mrOut.includes('⚠️ *риск*') && swChecks.mrOut.includes('*ключ* 🔑') && !/\*оговорка\*/.test(swChecks.mrOut),
+    swChecks.mrOut);
+  check('sw buildMessages scopes page sections, overview subpage bundle, and ask prompt without dry refusal',
+    /ТОЛЬКО раздел/.test(swChecks.bmScope.page0) && /см. «Главное, Архитектура и Следствия»/.test(swChecks.bmScope.page1) &&
+    /КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО/.test(swChecks.bmScope.ask) && swChecks.bmScope.ovSub.includes('SUB_OV_CTX'));
+  check('sw cacheKey prefix is stable and varies with temperature and context',
+    swChecks.ckRes.k1 === swChecks.ckRes.k2 && swChecks.ckRes.k1.startsWith('c:') &&
+    swChecks.ckRes.kT !== swChecks.ckRes.k1 && swChecks.ckRes.kC !== swChecks.ckRes.k1,
+    JSON.stringify(swChecks.ckRes));
+  check('sw deliver defers an overlay whose highlight is still queued', swChecks.deferRes?.defer === true, JSON.stringify(swChecks.deferRes));
+  check('sw deliver drops an overlay with an unresolvable parent', swChecks.fatalRes?.fatal === 'parent_failed', JSON.stringify(swChecks.fatalRes));
 
-  // E: Options queue pause, auto-flush on save, and drop (drain prior outbox items first)
+  // E: Options queue pause, queueList row, auto-flush + list empty on save, and Drop ✕
   await waitFor(() => sw.evaluate(async () => (await chrome.storage.local.get('outbox')).outbox?.length === 0), 15000);
   await sw.evaluate(async (base) => {
     const st = (await chrome.storage.local.get('settings')).settings || {};
-    await chrome.storage.local.set({ settings: { ...st, slackMode: 'webhook', slackWebhook: `${base}/missing`, sendOverlays: true, sendHighlights: true } });
+    await chrome.storage.local.set({ settings: { ...st, obsidianEnabled: false, slackMode: 'webhook', slackWebhook: `${base}/missing`, sendOverlays: true, sendHighlights: true } });
   }, BASE);
   await page.goto(`${BASE}/page`);
   await page.waitForTimeout(400);
@@ -749,18 +1100,44 @@ try {
     const { outbox = [] } = await chrome.storage.local.get('outbox');
     return outbox.length === 1 && /paused/.test(outbox[0].lastError || '');
   }), 8000);
+  check('queue: webhook 404 pauses the highlight in the outbox, nothing posted', pausedOk && hooks.length === hooksQ, `paused=${pausedOk}`);
+
   const opt2 = await ctx.newPage();
   await opt2.goto(`chrome-extension://${extId}/options.html`);
-  await waitFor(async () => /highlight/.test(await opt2.evaluate(() => document.getElementById('queueList')?.textContent || '')), 8000);
+  const rowShown = await waitFor(async () => /highlight/.test(await opt2.evaluate(() => document.getElementById('queueList')?.textContent || '')), 8000);
+  const rowText = await opt2.evaluate(() => document.getElementById('queueList')?.textContent || '');
+  check('queue: options queueList shows the paused highlight with its error', rowShown && /paused|404/.test(rowText), rowText.slice(0, 120));
+
   await opt2.fill('#slackWebhook', `${BASE}/hook`);
   await opt2.click('#save');
   const flushedOk = await waitFor(() => sw.evaluate(async () => (await chrome.storage.local.get('outbox')).outbox?.length === 0), 15000);
-  await opt2.close();
-  check('queue: webhook 404 pauses highlight and saving fixed webhook auto-flushes', pausedOk && flushedOk && hooks.length === hooksQ + 1,
-    `paused=${pausedOk} flushed=${flushedOk} hooks +${hooks.length - hooksQ}`);
+  await opt2.reload();
+  const listEmpty = await waitFor(async () => (await opt2.evaluate(() => document.getElementById('queueList')?.textContent || '')) === '', 8000);
+  check('queue: fixing the webhook in options and saving auto-flushes (+1 hook, list empties)',
+    flushedOk && hooks.length === hooksQ + 1 && listEmpty);
 
-  // F: Prefetch + join (ensure panel is hidden so drag across #p stays on the page)
-  await sw.evaluate(async () => { await chrome.storage.local.set({ overlayOpen: false }); });
+  const hooksD = hooks.length;
+  await sw.evaluate(async (base) => {
+    const st = (await chrome.storage.local.get('settings')).settings || {};
+    await chrome.storage.local.set({ settings: { ...st, slackWebhook: `${base}/missing` } });
+  }, BASE);
+  await page.evaluate(() => { const p = document.getElementById('p').firstChild; getSelection().setBaseAndExtent(p, 10, p, 50); });
+  await page.keyboard.press('s');
+  const paused2 = await waitFor(() => sw.evaluate(async () => (await chrome.storage.local.get('outbox')).outbox?.length === 1), 8000);
+  await opt2.reload();
+  const row2 = await waitFor(async () => /highlight/.test(await opt2.evaluate(() => document.getElementById('queueList')?.textContent || '')), 8000);
+  await opt2.click('#queueList li button');
+  const droppedOk = await waitFor(() => sw.evaluate(async () => (await chrome.storage.local.get('outbox')).outbox?.length === 0), 8000);
+  const droppedEmpty = await waitFor(async () => (await opt2.evaluate(() => document.getElementById('queueList')?.textContent || '')) === '', 8000);
+  await opt2.close();
+  check('queue: Drop ✕ discards the paused item, outbox empty, hooks unchanged',
+    paused2 && row2 && droppedOk && droppedEmpty && hooks.length === hooksD);
+
+  // F: Prefetch + join + Zero-card ask + Full 4-section failure + Width extremes
+  await sw.evaluate(async (base) => {
+    const st = (await chrome.storage.local.get('settings')).settings || {};
+    await chrome.storage.local.set({ settings: { ...st, slackWebhook: `${base}/hook` }, overlayOpen: false });
+  }, BASE);
   await page.goto(`${BASE}/page`);
   await page.waitForTimeout(500);
   const callsF = llmCalls.length;
@@ -770,9 +1147,56 @@ try {
   await page.mouse.move(box.x + box.width - 5, box.y + box.height / 2, { steps: 10 });
   await page.mouse.up();
   const preOk = await waitFor(() => llmCalls.length === callsF + 1, 8000);
+  const preCall = llmCalls.at(-1);
+  check('prefetch warms exactly one TL;DR section while the selection settles',
+    preOk && /ТОЛЬКО раздел «TL;DR»/.test(preCall?.messages?.[0]?.content || ''));
   await page.keyboard.press('q');
   const joinOk = await waitFor(() => llmCalls.length === callsF + 4, 15000);
-  check('prefetch warms TL;DR and q joins with +3 remaining sections', preOk && joinOk);
+  const joinDone = await waitFor(() => shadow(`r && /s$|из кэша/.test(r.querySelector('.card .status')?.textContent || '')`), 10000);
+  check('q joins the prefetched job: card done, exactly +3 more calls', joinOk && joinDone);
+
+  // Ask with zero cards sends (нет предыдущей карточки) and creates an Ответ card
+  const midZ = await center('.panel');
+  await page.mouse.move(midZ.x, midZ.y);
+  await page.evaluate(() => getSelection().removeAllRanges());
+  await page.keyboard.press('x');
+  const zeroOk = await waitFor(() => shadow(`r.querySelectorAll('.card').length === 0`), 3000);
+  const callsZ = llmCalls.length;
+  await isolated(`(r.querySelector('.ask input').focus(), true)`);
+  await page.keyboard.type('What is a cache?');
+  await page.keyboard.press('Enter');
+  const askZeroSent = await waitFor(() => llmCalls.length === callsZ + 1, 8000);
+  const askZeroMsg = llmCalls.at(-1)?.messages?.[1]?.content || '';
+  await waitFor(newestDone, 10000);
+  const askZeroLabel = await shadow(`r.querySelector('.card .meta b').textContent`);
+  await page.keyboard.press('Escape');
+  const askZeroBlurred = await shadow(`r.activeElement === null`);
+  check('ask with zero cards sends (нет предыдущей карточки) and makes an Ответ card',
+    zeroOk && askZeroSent && askZeroLabel === 'Ответ' && /\(нет предыдущей карточки\)/.test(askZeroMsg) && askZeroBlurred);
+
+  // Full failure of all 4 sections reports ошибка
+  await fetch(`${BASE}/fail?scope=${encodeURIComponent('ТОЛЬКО раздел')}`);
+  const callsF2 = llmCalls.length;
+  await page.evaluate(() => { const p = document.getElementById('p').firstChild; getSelection().setBaseAndExtent(p, 10, p, 70); });
+  await page.keyboard.press('q');
+  const failOk = await waitFor(async () => llmCalls.length === callsF2 + 4 && /ошибка/.test(await shadow(`r.querySelector('.card .status')?.textContent || ''`)), 15000);
+  const failErrText = await shadow(`r.querySelector('.card .err')?.textContent || ''`);
+  await fetch(`${BASE}/fail?off=1`);
+  check('full failure of all 4 sections reports ошибка with a non-empty error (+4 calls)',
+    failOk && failErrText.length > 0);
+
+  // Width extremes: 380 / 900 / 580 apply on toggle
+  for (const w of [380, 900, 580]) {
+    await sw.evaluate(async (width) => {
+      const { settings } = await chrome.storage.local.get('settings');
+      await chrome.storage.local.set({ settings: { ...settings, width } });
+    }, w);
+    await page.keyboard.press('/');
+    await page.keyboard.press('/');
+    const matchedW = await waitFor(() => shadow(`Math.abs(Math.round(r.querySelector('.panel').getBoundingClientRect().width) - ${w}) <= 2`), 3000);
+    const shownW = await shadow(`Math.round(r.querySelector('.panel').getBoundingClientRect().width)`);
+    check(`width ${w} applies on toggle`, matchedW && Math.abs(shownW - w) <= 2, `panel=${shownW}`);
+  }
 
   // G: keysRequirePanel & editor guard
   await sw.evaluate(async () => { const { settings } = await chrome.storage.local.get('settings'); await chrome.storage.local.set({ settings: { ...settings, keysRequirePanel: true } }); });
@@ -781,11 +1205,17 @@ try {
   await page.keyboard.press('/');
   await page.evaluate(() => { const p = document.getElementById('p').firstChild; getSelection().setBaseAndExtent(p, 0, p, 12); });
   const callsK = llmCalls.length;
+  const cardsK = await shadow(`r.querySelectorAll('.card').length`);
   await page.keyboard.press('q');
   await page.waitForTimeout(600);
-  check('keysRequirePanel: hidden-panel q sends nothing', llmCalls.length === callsK);
-
+  check('keysRequirePanel: hidden-panel q sends nothing and adds no card',
+    llmCalls.length === callsK && (await shadow(`r.querySelectorAll('.card').length`)) === cardsK);
   await page.keyboard.press('/');
+  await page.keyboard.press('q');
+  const gateOk = await waitFor(() => llmCalls.length === callsK + 4, 15000);
+  const gateDone = await waitFor(newestDone, 10000);
+  check('keysRequirePanel: shown-panel q streams a card (+4 calls)', gateOk && gateDone);
+
   await page.evaluate(() => {
     const d = document.createElement('div');
     d.className = 'cm-editor'; d.tabIndex = 0; d.textContent = 'x'; d.id = 'lens-ed';

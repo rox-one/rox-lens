@@ -148,6 +148,10 @@
   // ============ PAGE BUNDLE & CRAWLER STATE ============
   let currentPageBundle = null;
   let crawlController = null;
+  let bundleCrawlPromise = null;
+  let bundleCrawlUrl = '';
+  let bundleCrawledUrl = '';
+  let subpageLoadingText = '';
   let tabChatHistory = [];
   let latestPageSummaryText = '';
 
@@ -169,79 +173,133 @@
     return currentPageBundle;
   }
 
-  function updateSubpagesBadges(count, loading = false) {
+  function updateSubpagesBadges(count, loading = false, total = 0) {
+    subpageLoadingText = loading
+      ? (total > 0 ? `Собираю разделы (${count}/${total})…` : 'Собираю разделы…')
+      : '';
     if (!panel) return;
-    const text = count > 0 ? `Страница + ${count} разд.` : (loading ? 'Сбор разделов…' : '');
+    const text = loading
+      ? subpageLoadingText
+      : (count > 0 ? `Страница + ${count} разд.` : '');
     const hb = panel.querySelector('.subpages-header-badge');
     if (hb) {
       hb.textContent = text;
       hb.style.display = text ? 'inline-flex' : 'none';
     }
     for (const c of cards) {
-      if (c.mode !== 'page') continue;
+      if (c.mode !== 'page' && c.mode !== 'overview') continue;
       const sb = c.el.querySelector('.subpages-badge');
       if (sb) {
-        sb.textContent = count > 0 ? `Страница + ${count} разделов` : (loading ? 'сбор разделов…' : '');
+        sb.textContent = loading
+          ? subpageLoadingText
+          : (count > 0 ? `Страница + ${count} разделов` : '');
         sb.style.display = sb.textContent ? 'inline-block' : 'none';
       }
     }
+    if (pill && !visible) updatePill();
   }
 
-  async function refreshPageBundle({ crawl = true } = {}) {
-    await extractAndCacheMainPage();
-    if (!crawl || ui.autoCrawlSubpages === false || !EXT.crawlSubpages) {
-      updateSubpagesBadges(0, false);
-      return currentPageBundle;
-    }
-    if (crawlController) crawlController.abort();
-    crawlController = new AbortController();
-    const sig = crawlController.signal;
-    const links = EXT.discoverSubpages ? EXT.discoverSubpages(document, location.href, ui.maxSubpages || 20) : [];
-    if (!links.length) {
-      updateSubpagesBadges(0, false);
-      return currentPageBundle;
-    }
-    updateSubpagesBadges(0, true);
-    const subpages = await EXT.crawlSubpages(document, location.href, {
-      maxSubpages: ui.maxSubpages || 20,
-      concurrency: 3,
-      signal: sig,
-      getCached: async (urls) => {
-        try {
-          const r = await chrome.runtime.sendMessage({ type: 'subpageCacheGet', urls });
-          return r?.cached || {};
-        } catch { return {}; }
-      },
-      putCached: async (subpage) => {
-        try {
-          await chrome.runtime.sendMessage({ type: 'subpageCachePut', subpage });
-        } catch { /* ignore */ }
-      },
-      onProgress: (done) => {
-        if (!sig.aborted) updateSubpagesBadges(done, done < links.length);
-      }
-    });
-    if (sig.aborted) return currentPageBundle;
+  function applySubpagesSnapshot(subpages, loading = false, total = 0) {
+    if (!currentPageBundle) return;
+    const listSub = Array.isArray(subpages) ? subpages.filter((s) => s && s.markdown) : [];
     const extracted = EXT.extractAllUrlsAndEntities
-      ? EXT.extractAllUrlsAndEntities(document, location.href, subpages)
+      ? EXT.extractAllUrlsAndEntities(document, location.href, listSub)
       : { urls: currentPageBundle.urls, entities: currentPageBundle.entities };
     const combined = [
       currentPageBundle.mainPage.markdown,
-      ...subpages.map((sp) => `\n\n## Подстраница: ${sp.title || sp.url}\nURL: ${sp.url}\n\n${sp.markdown}`)
+      ...listSub.map((sp) => `\n\n## Подстраница: ${sp.title || sp.url}\nURL: ${sp.url}\n\n${sp.markdown}`)
     ].join('');
     currentPageBundle = {
       mainPage: currentPageBundle.mainPage,
-      subpages,
+      subpages: listSub,
       urls: extracted.urls || [],
       entities: extracted.entities || [],
       fullCombinedMarkdown: combined
     };
-    updateSubpagesBadges(subpages.length, false);
-    try {
-      chrome.runtime.sendMessage({ type: 'savePageBundle', bundle: currentPageBundle }).catch(() => {});
-    } catch { /* ignore */ }
-    for (const c of cards) {
-      if (c.mode === 'page' && c.done) refreshCardSpoiler(c);
+    updateSubpagesBadges(listSub.length, loading, total);
+    refreshAskHint();
+  }
+
+  function refreshPageBundle({ crawl = true } = {}) {
+    const targetUrl = location.href;
+    bundleCrawlUrl = targetUrl;
+
+    const p = (async () => {
+      try {
+        await extractAndCacheMainPage();
+        if (!crawl || ui.autoCrawlSubpages === false || !EXT.crawlSubpages) {
+          bundleCrawledUrl = targetUrl;
+          updateSubpagesBadges(0, false, 0);
+          return currentPageBundle;
+        }
+        if (crawlController) crawlController.abort();
+        crawlController = new AbortController();
+        const sig = crawlController.signal;
+        const links = EXT.discoverSubpages ? EXT.discoverSubpages(document, targetUrl, ui.maxSubpages || 20) : [];
+        if (!links.length) {
+          bundleCrawledUrl = targetUrl;
+          updateSubpagesBadges(0, false, 0);
+          return currentPageBundle;
+        }
+
+        updateSubpagesBadges(0, true, links.length);
+        const partialByUrl = new Map();
+
+        const subpages = await EXT.crawlSubpages(document, targetUrl, {
+          maxSubpages: ui.maxSubpages || 20,
+          concurrency: 3,
+          signal: sig,
+          getCached: async (urls) => {
+            try {
+              const r = await chrome.runtime.sendMessage({ type: 'subpageCacheGet', urls });
+              return r?.cached || {};
+            } catch { return {}; }
+          },
+          putCached: async (subpage) => {
+            try {
+              await chrome.runtime.sendMessage({ type: 'subpageCachePut', subpage });
+            } catch { /* ignore */ }
+          },
+          onProgress: (done, total, item) => {
+            if (sig.aborted || location.href !== targetUrl) return;
+            if (item && item.url && item.markdown) partialByUrl.set(item.url, item);
+            applySubpagesSnapshot([...partialByUrl.values()], done < total, total);
+            updateSubpagesBadges(done, done < total, total);
+          }
+        });
+        if (sig.aborted || location.href !== targetUrl) return currentPageBundle;
+        bundleCrawledUrl = targetUrl;
+        applySubpagesSnapshot(subpages, false, links.length);
+        try {
+          chrome.runtime.sendMessage({ type: 'savePageBundle', bundle: currentPageBundle }).catch(() => {});
+        } catch { /* ignore */ }
+        for (const c of cards) {
+          if ((c.mode === 'page' || c.mode === 'overview') && c.done) refreshCardSpoiler(c);
+        }
+        return currentPageBundle;
+      } finally {
+        if (bundleCrawlPromise === p) bundleCrawlPromise = null;
+      }
+    })();
+
+    bundleCrawlPromise = p;
+    return p;
+  }
+
+  async function ensureBundleReady(softTimeoutMs = 3800) {
+    const targetUrl = location.href;
+    if (ui.autoCrawlSubpages !== false && EXT.crawlSubpages && bundleCrawledUrl !== targetUrl) {
+      const p = (bundleCrawlPromise && bundleCrawlUrl === targetUrl)
+        ? bundleCrawlPromise
+        : refreshPageBundle({ crawl: true });
+      if (p) {
+        await Promise.race([
+          p,
+          new Promise((resolve) => setTimeout(resolve, softTimeoutMs))
+        ]);
+      }
+    } else if (!currentPageBundle || currentPageBundle.mainPage?.url !== targetUrl) {
+      await extractAndCacheMainPage();
     }
     return currentPageBundle;
   }
@@ -845,10 +903,12 @@
     const hasSel = !!pageSelection();
     pill.classList.toggle('hide', visible);
     pill.classList.toggle('sel', hasSel);
-    pill.title = pill.classList.contains('ready') ? 'Готова сводка страницы — нажмите, чтобы открыть' : 'Rox Lens: нажмите /, чтобы открыть';
+    pill.title = pill.classList.contains('ready')
+      ? 'Готова сводка страницы — нажмите, чтобы открыть'
+      : (subpageLoadingText || 'Rox Lens: нажмите /, чтобы открыть');
     setHTML(pill, hasSel
       ? `${pillLogo()}q TL;DR · w внедрить · d вглубь · b части · m карта · s сохранить`
-      : `${pillLogo()}Rox Lens · / открыть`);
+      : `${pillLogo()}${subpageLoadingText || 'Rox Lens · / открыть'}`);
   }
 
   function setPinnedCard(card) {
@@ -996,8 +1056,8 @@
     activeCard = card;
     refreshAskHint();
     setFold(card, false, false);
-    if (mode === 'page' && currentPageBundle?.subpages?.length) {
-      updateSubpagesBadges(currentPageBundle.subpages.length, false);
+    if ((mode === 'page' || mode === 'overview') && (currentPageBundle?.subpages?.length || bundleCrawlPromise)) {
+      updateSubpagesBadges(currentPageBundle?.subpages?.length || 0, !!bundleCrawlPromise);
     }
     return card;
   }
@@ -1810,7 +1870,7 @@
 
   async function initPageFlow({ waitStable = true } = {}) {
     if (waitStable) await waitForDomStable(350, 1400);
-    const bundle = await refreshPageBundle({ crawl: true });
+    const bundle = await ensureBundleReady(3800);
     if (ui.autoSummary && autoDoneFor !== location.href && eligibleForSummary()) {
       if (document.visibilityState === 'visible') {
         autoDoneFor = location.href;
@@ -1848,7 +1908,7 @@
       return slackFeedback('highlight');
     }
     if (mode === 'overview' && !p) {
-      const bundle = currentPageBundle || (await extractAndCacheMainPage());
+      const bundle = await ensureBundleReady(3800);
       return run('overview', bundle.mainPage.markdown, '', null, { bundle });
     }
     if (!p) return;
@@ -1926,6 +1986,11 @@
   function handleRouteChange() {
     if (location.href === lastUrl) return;
     lastUrl = location.href;
+    if (crawlController) crawlController.abort();
+    bundleCrawlPromise = null;
+    bundleCrawlUrl = '';
+    bundleCrawledUrl = '';
+    subpageLoadingText = '';
     tabChatHistory = [];
     latestPageSummaryText = '';
     pageHL?.clear();
