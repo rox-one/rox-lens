@@ -5,7 +5,7 @@
 <title>Настройки Rox Lens</title>
 <style>
   @font-face{font-family:'Rox Inter';src:url(fonts/inter-variable.woff2) format('woff2');font-weight:100 900;font-display:swap}
-  body{font:300 14px/1.6 'Rox Inter',Inter,-apple-system,system-ui,sans-serif;-webkit-font-smoothing:antialiased;max-width:760px;margin:32px auto;padding:0 24px;color:#18181b;background:#fafafa}
+  body{font:300 14px/1.6 'Rox Inter',Inter,-apple-system,system-ui,sans-serif;-webkit-font-smoothing:antialiased;max-width:800px;margin:32px auto;padding:0 24px 48px;color:#18181b;background:#fafafa}
   h1{display:flex;align-items:center;gap:12px;font-size:22px;font-weight:500;margin:0 0 8px;color:#000}
   h1 img{width:32px;height:32px;border-radius:8px;box-shadow:0 0 0 1px rgba(0,0,0,.12)}
   h2{font-size:15px;font-weight:500;margin:32px 0 8px;padding-top:16px;border-top:1px solid #e4e4e9;color:#000}
@@ -22,13 +22,24 @@
   .out{font-size:12.5px;margin-left:4px}
   .ok{color:#137333}.bad{color:#c5221f}
   kbd{font:12px ui-monospace,Menlo,monospace;background:#eee;border:1px solid #ddd;border-radius:4px;padding:0 5px}
+  code{font:12px ui-monospace,Menlo,monospace;background:#efefef;padding:1px 5px;border-radius:4px}
+  pre{font:12px ui-monospace,Menlo,monospace;background:#f0f0f3;padding:10px 12px;border-radius:8px;overflow:auto;border:1px solid #e0e0e6}
   table{border-collapse:collapse;font-size:13px}td{padding:3px 12px 3px 0}
   .hide{display:none}
+  .guide-box{background:#fff;border:1px solid #e0e0e6;border-radius:10px;padding:12px 16px;margin-top:8px}
+  .guide-item{margin:6px 0;font-size:13px}
+  .sw{display:inline-block;padding:0 5px;border-radius:4px;font-weight:500}
+  .sw-y{background:rgba(255,205,0,.35);box-shadow:inset 0 -2px 0 #e0a800}
+  .sw-g{background:rgba(46,160,67,.22);box-shadow:inset 0 -2px 0 rgba(46,160,67,.6)}
+  .sw-b{background:rgba(56,132,255,.22);box-shadow:inset 0 -2px 0 rgba(56,132,255,.6)}
+  .sw-r{background:rgba(229,72,77,.22);box-shadow:inset 0 -2px 0 rgba(229,72,77,.6)}
+  .sw-v{background:rgba(148,92,214,.24);box-shadow:inset 0 -2px 0 rgba(148,92,214,.6)}
+  .sw-dot{border-bottom:1.5px dotted #18181b}
 </style>
 </head>
 <body>
 <h1><img src="icons/icon32.png" alt="" width="32" height="32">Rox Lens</h1>
-<div class="muted">Выделите текст на любой странице и нажмите клавишу. При включённой предзагрузке (ниже) выделенный мышью или клавиатурой текст заранее отправляется на TL;DR; без неё ничего не покидает страницу, пока вы не нажмёте клавишу.</div>
+<div class="muted">Выделите текст на любой странице и нажмите клавишу, либо используйте автоматический сбор всей страницы, подстраниц, глоссария и синхронизацию с Obsidian/Slack.</div>
 <table style="margin-top:12px">
   <tr><td><kbd>/</kbd></td><td>показать или скрыть панель (также <kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>L</kbd>, иконка на панели инструментов, контекстное меню)</td></tr>
   <tr><td><kbd>q</kbd></td><td>подсветка + TL;DR, объяснение, примеры, варианты применения</td></tr>
@@ -57,14 +68,21 @@
   <div><label for="temperature">Температура</label><input id="temperature" type="number" min="0" max="1.5" step="0.1"></div>
 </div>
 <div class="row">
-  <div><label for="maxContextChars">Максимум контекста страницы, символов</label><input id="maxContextChars" type="number" min="4000" max="400000" step="1000"></div>
   <div><label for="maxSectionTokens">Максимум токенов на раздел</label><input id="maxSectionTokens" type="number" min="256" max="16384" step="256"></div>
+  <div><label for="maxParallelStreams">Параллельных потоков генерации (1–8)</label><input id="maxParallelStreams" type="number" min="1" max="8" step="1"></div>
 </div>
-<div class="muted">Каждая карточка пишется 2–5 параллельными запросами, по одному на раздел. Выделенный текст попадает в каждый из них, поэтому большой контекст стоит пропорционально больше токенов.</div>
-<label class="check"><input id="prefetch" type="checkbox"> Предзагрузка: запускать TL;DR уже при выделении текста, чтобы <kbd>q</kbd> открывался мгновенно (тратит токены на выделения, о которых вы не спрашивали)</label>
+<label class="check"><input id="prefetch" type="checkbox"> Предзагрузка: запускать TL;DR уже при выделении текста, чтобы <kbd>q</kbd> открывался мгновенно</label>
 <label for="apiKey">API-ключ</label><input id="apiKey" type="password" autocomplete="off">
-<div class="muted">Хранится только в этом браузере (chrome.storage.local). Для своих URL вне перечисленных хостов нужно соответствующее разрешение хоста в manifest.json.</div>
+<div class="muted">Хранится только в этом браузере (chrome.storage.local).</div>
 <button id="testLLM">Проверить модель</button><span id="llmOut" class="out"></span>
+
+<h2 id="crawling">Сбор контента и подстраниц</h2>
+<div class="muted">100% текста страницы (включая закрытые <code>&lt;details&gt;</code>, неактивные вкладки, таблицы и блоки кода) сохраняется в IndexedDB без обрезки.</div>
+<div class="row">
+  <div><label for="maxContextChars">Максимум контекста в LLM, символов (до 500 000)</label><input id="maxContextChars" type="number" min="4000" max="500000" step="5000"></div>
+  <div><label for="maxSubpages">Лимит подстраниц на домен/раздел</label><input id="maxSubpages" type="number" min="0" max="60" step="1"></div>
+</div>
+<label class="check"><input id="autoCrawlSubpages" type="checkbox"> Автоматически собирать подстраницы и разделы из навигации (пул concurrency = 3 + кэш в IndexedDB)</label>
 
 <h2>Ответы</h2>
 <label for="language">Язык</label>
@@ -73,40 +91,65 @@
   <option value="auto">Как в выделенном тексте</option>
   <option value="English">Английский</option>
 </select>
-<label class="check"><input id="autoSummary" type="checkbox"> Автоматическая двухколоночная сводка страницы на страницах с настоящим текстом (3 параллельных запроса на страницу; никогда не отправляется в Slack)</label>
-<label for="profile">Обо мне и моих проектах (используется <kbd>w</kbd>)</label>
+<label class="check"><input id="autoSummary" type="checkbox"> Автоматическая 5-потоковая двухколоночная сводка страницы (Q&amp;A, Action Plan, Контент-пакет, Глоссарий + Entities/URLs)</label>
+<label for="profile">Обо мне и моих проектах (используется в <kbd>w</kbd> и в Action Plan каждой страницы)</label>
 <textarea id="profile" placeholder="Роль, стек, текущие проекты по одной строке, цели. Пример:&#10;- Соло-основатель, TypeScript + Python&#10;- Проект A: расширение Chrome для исследовательских заметок&#10;- Проект B: Slack-бот для стендапов команды"></textarea>
 
-<h2>Slack</h2>
-<label for="slackMode">Доставка</label>
+<h2 id="obsidian">Obsidian — автоматическая база знаний</h2>
+<label class="check"><input id="obsidianEnabled" type="checkbox"> Автоматически сохранять каждую посещённую страницу в Obsidian (группировка по дням <code>YYYY-MM-DD/domain/</code>, индексы дня и домена)</label>
+<label for="obsidianMode">Транспорт сохранения</label>
+<select id="obsidianMode">
+  <option value="downloads">Тихая синхронизация папки (chrome.downloads — без окон и лишних кликов)</option>
+  <option value="rest">Obsidian Local REST API (HTTP PUT напрямую в Vault)</option>
+</select>
+<div id="obsDownloadsBox">
+  <label for="obsidianSubfolder">Подпапка в Загрузках (Downloads)</label><input id="obsidianSubfolder" type="text" placeholder="RoxLens-Obsidian">
+  <div class="muted" style="margin-top:6px">Для Obsidian после обновления удобнее всего либо включить плагин Local REST API в вашем Vault, либо один раз выполнить в терминале симлинк папки автосохранения в ваш Vault — тогда заметки будут появляться в Obsidian мгновенно при открытии любой вкладки вообще без каких-либо всплывающих окон и лишних кликов:</div>
+  <pre id="symlinkCmd">ln -s ~/Downloads/RoxLens-Obsidian ~/Path/To/Your/Vault/RoxLens</pre>
+  <button id="copySymlink" type="button">Копировать команду</button><span id="symlinkOut" class="out"></span>
+</div>
+<div id="obsRestBox">
+  <div class="row">
+    <div><label for="obsidianApiUrl">Local REST API URL</label><input id="obsidianApiUrl" type="text" placeholder="http://127.0.0.1:27123"></div>
+    <div><label for="obsidianVaultFolder">Папка в Vault</label><input id="obsidianVaultFolder" type="text" placeholder="RoxLens"></div>
+  </div>
+  <label for="obsidianApiKey">Obsidian REST API Key</label><input id="obsidianApiKey" type="password" autocomplete="off">
+</div>
+<button id="testObsidian">Проверить сохранение в Obsidian</button><span id="obsidianOut" class="out"></span>
+<button id="buildDailySummary">Собрать саммари за день</button><span id="dailyOut" class="out"></span>
+
+<h2 id="logging">Slack и Full Audit Log</h2>
+<label for="slackMode">Доставка Slack</label>
 <select id="slackMode">
   <option value="off">Выкл.</option>
-  <option value="webhook">Входящий вебхук (проще всего, один канал, без тредов)</option>
-  <option value="bot">Токен бота (ответы ИИ идут в тред под своей подсветкой)</option>
+  <option value="webhook">Входящий вебхук (последовательные части без обрезки)</option>
+  <option value="bot">Токен бота (треды + загрузка .md-файлов или чанки в тред)</option>
 </select>
 <div id="webhookBox">
   <label for="slackWebhook">URL вебхука</label><input id="slackWebhook" type="password" placeholder="https://hooks.slack.com/services/…">
 </div>
 <div id="botBox">
   <div class="row">
-    <div><label for="slackToken">Токен бота (xoxb-…, scope chat:write)</label><input id="slackToken" type="password"></div>
+    <div><label for="slackToken">Токен бота (xoxb-…, scope chat:write, files:write)</label><input id="slackToken" type="password"></div>
     <div><label for="slackChannel">ID канала (C…)</label><input id="slackChannel" type="text"></div>
   </div>
-  <div class="muted">Токен бота и канал по умолчанию уже заполнены и работают. Если замените токен на своего бота, сначала пригласите его в канал: <code>/invite @your-bot</code>.</div>
-  <label class="check"><input id="threadReplies" type="checkbox"> Публиковать ответы ИИ и фрагменты из панели ответами в треде</label>
+  <label class="check"><input id="threadReplies" type="checkbox"> Публиковать ответы ИИ, части длинных сообщений и фрагменты в треде</label>
 </div>
 <label class="check"><input id="sendHighlights" type="checkbox"> Отправлять подсветки</label>
 <label class="check"><input id="sendOverlays" type="checkbox"> Отправлять сгенерированные ответы</label>
+<label class="check"><input id="sendAutoSummaries" type="checkbox"> Отправлять автоматические сводки посещённых страниц в Slack (без обрезки)</label>
+<label class="check"><input id="sendFullContentToSlack" type="checkbox"> Отправлять 100% полного контента страницы и подстраниц в тред Slack (.md-файл или многочастные сообщения)</label>
 <label class="check"><input id="sendSnippets" type="checkbox"> Отправлять текст, сохранённый из панели по <kbd>s</kbd></label>
+<label for="auditWebhookUrl">Опциональный локальный HTTP Webhook URL для Full Audit Log (100% JSON-лог)</label><input id="auditWebhookUrl" type="text" placeholder="http://127.0.0.1:9999/audit">
 <button id="testSlack">Отправить тестовое сообщение</button><span id="slackOut" class="out"></span>
-<div class="muted" style="margin-top:10px">Очередь: <span id="queue">…</span>
+<div class="muted" style="margin-top:10px">Очередь Slack: <span id="queue">…</span>
   <button id="retry">Повторить неудачные</button><button id="clearQ">Очистить очередь</button></div>
 <ul id="queueList" style="font-size:12.5px;padding-left:18px"></ul>
 
 <h2 id="overlay">Панель</h2>
-<div class="muted">Ответы идут в две колонки: основной текст и заметки на полях — по умолчанию 10 pt и 8 pt, оба размера настраиваются здесь; пропорция 70/30 остаётся фиксированной. Наводите на подчёркнутые пунктиром термины, сокращения и сущности, чтобы увидеть определения; строки, начинающиеся с <code>&gt;&gt;</code>, становятся заметками на полях.</div>
+<div class="muted">Ответы идут в две колонки (70% / 30%): основной текст и заметки/термины на полях — по умолчанию 10 pt и 8 pt. Все аббревиатуры и сложные термины автоматически подчёркиваются пунктиром с 3-блочным русским разбором при наведении.</div>
 <div class="row">
-  <div><label for="opacity">Непрозрачность фона (от 0,6 до 1, ниже — хуже читаемость)</label><input id="opacity" type="number" min="0.6" max="1" step="0.05"></div>
+  <div><label for="opacity">Непрозрачность фона (от 0,6 до 1)</label><input id="opacity" type="number" min="0.6" max="1" step="0.05"></div>
   <div><label for="width">Ширина, px (или потяните внутренний край панели)</label><input id="width" type="number" min="380" max="900" step="10"></div>
 </div>
 <div class="row">
@@ -129,9 +172,23 @@
 <label class="check"><input id="keysRequirePanel" type="checkbox"> Клавиши <kbd>q</kbd>/<kbd>w</kbd>/<kbd>d</kbd>/<kbd>b</kbd>/<kbd>m</kbd>/<kbd>o</kbd>/<kbd>s</kbd> работают только при открытой панели</label>
 <div style="margin-top:12px"><button id="saveOverlay" class="primary">Сохранить</button><span id="saveOverlayOut" class="out"></span></div>
 
+<h2 id="formatting-guide">Стандарт форматирования ответов, карточек и заметок Obsidian</h2>
+<div class="guide-box">
+  <div class="guide-item"><span class="sw sw-y">==ключевой тезис==</span> — жёлтый маркер: главная мысль блока или главный вывод.</div>
+  <div class="guide-item"><span class="sw sw-g">[[hl:green|факты]]</span> — зелёный (✅): проверяемые факты, метрики, замеры, доказательства.</div>
+  <div class="guide-item"><span class="sw sw-b">[[hl:blue|определение]]</span> — синий (ℹ️): ключевые определения и архитектурные инварианты.</div>
+  <div class="guide-item"><span class="sw sw-r">[[hl:red|риски]]</span> — красный (⚠️): риски, ограничения, узкие места, trade-offs.</div>
+  <div class="guide-item"><span class="sw sw-v">[[hl:violet|следствия]]</span> — фиолетовый (🔗): связи, выводы и следствия второго порядка.</div>
+  <div class="guide-item"><span class="sw-dot">Пунктирный термин / АББР</span> — автоматический 3-блочный русский разбор при наведении (в Obsidian — <code>термин^[Что это | Нахрена нужно | Почему важно]</code>): <strong>Что это значит</strong> · <strong>Нахрена это нужно</strong> · <strong>Почему важно</strong>.</div>
+  <div class="guide-item"><strong>Правая колонка (30%) и Callouts:</strong> синхронизированные заметки <code>&gt;&gt;</code>, глоссарий терминов и развёрнутые блоки <code>&gt; [!abstract]</code>, <code>&gt; [!question]</code>, <code>&gt; [!tip]</code>, <code>&gt; [!info]</code> в Obsidian.</div>
+  <div class="guide-item"><strong>Спойлер Entities + URLs:</strong> внизу каждой карточки и заметки — 100% сущностей и всех URL страницы + машиночитаемый <code>```json```</code> блок.</div>
+</div>
+
 <h2>Данные</h2>
 <button id="export">Экспорт подсветок (JSON)</button>
+<button id="exportAuditLog">Экспорт полного лога из IndexedDB (JSON)</button><span id="exportOut" class="out"></span>
 <div style="margin-top:22px"><button id="save" class="primary">Сохранить</button><span id="saveOut" class="out"></span></div>
+<script src="lib/shared.js"></script>
 <script src="options.js"></script>
 </body>
 </html>
