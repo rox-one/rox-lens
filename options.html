@@ -105,7 +105,8 @@
 <div id="obsDownloadsBox">
   <label for="obsidianSubfolder">Подпапка в Загрузках (Downloads)</label><input id="obsidianSubfolder" type="text" placeholder="RoxLens-Obsidian">
   <div class="muted" style="margin-top:6px">Для Obsidian после обновления удобнее всего либо включить плагин Local REST API в вашем Vault, либо один раз выполнить в терминале симлинк папки автосохранения в ваш Vault — тогда заметки будут появляться в Obsidian мгновенно при открытии любой вкладки вообще без каких-либо всплывающих окон и лишних кликов:</div>
-  <pre>ln -s ~/Downloads/RoxLens-Obsidian ~/Path/To/Your/Vault/RoxLens</pre>
+  <pre id="symlinkCmd">ln -s ~/Downloads/RoxLens-Obsidian ~/Path/To/Your/Vault/RoxLens</pre>
+  <button id="copySymlink" type="button">Копировать команду</button><span id="symlinkOut" class="out"></span>
 </div>
 <div id="obsRestBox">
   <div class="row">

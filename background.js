@@ -141,8 +141,17 @@ const sleep = (ms, signal) => new Promise((ok, no) => {
 });
 
 // ============ LLM ============
+function isLocalBaseUrl(rawUrl) {
+  try {
+    const h = new URL(String(rawUrl || '')).hostname.toLowerCase();
+    return h === 'localhost' || h === '127.0.0.1' || h === '::1';
+  } catch {
+    return false;
+  }
+}
+
 async function streamChat(s, messages, onDelta, signal, attempt = 0, meta = {}) {
-  if (!s.apiKey && !/localhost|127\.0\.0\.1/.test(s.baseUrl)) {
+  if (!s.apiKey && !isLocalBaseUrl(s.baseUrl)) {
     throw new Error('No API key. Open Rox Lens options (press , in the overlay).');
   }
   const res = await fetch(`${s.baseUrl.replace(/\/+$/, '')}/chat/completions`, {
@@ -665,9 +674,23 @@ async function enqueue(s, item) {
   if (s.slackMode === 'off') return;
   if (item.kind === 'highlight' && !s.sendHighlights) return;
   if (item.kind === 'snippet' && !s.sendSnippets) return;
+  const qid = crypto.randomUUID();
+  const { fullMarkdown, ...rest } = item;
+  let fullMdId = item.fullMdId || null;
+  if (fullMarkdown) {
+    fullMdId = qid;
+    await IDB.putBlob(fullMdId, fullMarkdown).catch(() => { fullMdId = null; });
+  }
   await withLock(async () => {
     const { outbox = [] } = await chrome.storage.local.get('outbox');
-    outbox.push({ ...item, qid: crypto.randomUUID(), attempts: 0, nextAt: 0, at: Date.now() });
+    outbox.push({
+      ...rest,
+      ...(fullMdId ? { fullMdId } : (fullMarkdown ? { fullMarkdown } : {})),
+      qid,
+      attempts: 0,
+      nextAt: 0,
+      at: Date.now()
+    });
     await chrome.storage.local.set({ outbox });
   });
   flush();
@@ -675,6 +698,9 @@ async function enqueue(s, item) {
 
 const FATAL = new Set(['invalid_blocks', 'is_archived', 'msg_too_long', 'parent_failed']);
 const SETUP = new Set(['invalid_auth', 'not_authed', 'not_in_channel', 'channel_not_found', 'missing_scope', 'account_inactive', 'token_revoked', 'no_config']);
+
+const slackApiRoot = (s) => String(s?.slackApiBase || 'https://slack.com/api').replace(/\/+$/, '');
+const isRealSlackApi = (s) => slackApiRoot(s).startsWith('https://slack.com/');
 
 async function postSlackWebhook(url, payload) {
   const res = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
@@ -687,7 +713,7 @@ async function postSlackWebhook(url, payload) {
 }
 
 async function postSlackBot(s, payload) {
-  const res = await fetch('https://slack.com/api/chat.postMessage', {
+  const res = await fetch(`${slackApiRoot(s)}/chat.postMessage`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json; charset=utf-8', Authorization: `Bearer ${s.slackToken}` },
     body: JSON.stringify({ channel: s.slackChannel, ...payload })
@@ -699,13 +725,13 @@ async function postSlackBot(s, payload) {
   return { ok: true, ts: j.ts };
 }
 
-async function uploadSlackMarkdownFile(s, threadTs, item) {
-  const content = String(item.fullMarkdown || '');
+async function uploadSlackMarkdownFile(s, threadTs, item, fullMarkdown) {
+  const content = String(fullMarkdown || '');
   if (!content) return { ok: false };
   const bytes = new TextEncoder().encode(content);
   const filename = `${S.slugify(item.page?.title || item.page?.url || 'rox-lens', 48)}.md`;
   const form = new URLSearchParams({ filename, length: String(bytes.byteLength) });
-  const r1 = await fetch('https://slack.com/api/files.getUploadURLExternal', {
+  const r1 = await fetch(`${slackApiRoot(s)}/files.getUploadURLExternal`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/x-www-form-urlencoded', Authorization: `Bearer ${s.slackToken}` },
     body: form.toString()
@@ -726,7 +752,7 @@ async function uploadSlackMarkdownFile(s, threadTs, item) {
     channel_id: s.slackChannel,
     ...(threadTs ? { thread_ts: threadTs } : {})
   };
-  const r3 = await fetch('https://slack.com/api/files.completeUploadExternal', {
+  const r3 = await fetch(`${slackApiRoot(s)}/files.completeUploadExternal`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json; charset=utf-8', Authorization: `Bearer ${s.slackToken}` },
     body: JSON.stringify(completeBody)
@@ -738,23 +764,29 @@ async function uploadSlackMarkdownFile(s, threadTs, item) {
 
 async function deliver(item, s) {
   const payloads = buildPayloads(item);
+  const fullMarkdown = item.fullMarkdown || (item.fullMdId ? await IDB.getBlob(item.fullMdId).catch(() => '') : '');
+  const paceDelay = (idx) => (idx > 0 && isRealSlackApi(s) ? sleep(1100) : Promise.resolve());
 
   if (s.slackMode === 'webhook') {
     if (!s.slackWebhook) return { setup: 'no_config' };
-    for (const p of payloads) {
-      const r = await postSlackWebhook(s.slackWebhook, { ...p, unfurl_links: false, unfurl_media: false });
-      if (!r.ok) return r;
+    const startPart = item.sentParts || 0;
+    for (let i = startPart; i < payloads.length; i++) {
+      await paceDelay(i - startPart);
+      const r = await postSlackWebhook(s.slackWebhook, { ...payloads[i], unfurl_links: false, unfurl_media: false });
+      if (!r.ok) return { ...r, sentParts: i };
     }
-    if (item.fullMarkdown && s.sendFullContentToSlack !== false) {
+    if (fullMarkdown && s.sendFullContentToSlack !== false) {
       const link = pageLink(item.page);
       const rawPayloads = splitBlocksIntoPayloads(
         `📄 *Полный контент страницы* · ${link}`,
         `Полный контент: ${item.page?.title || item.page?.url || ''}`,
-        chunk(escSlack(item.fullMarkdown))
+        chunk(escSlack(fullMarkdown))
       );
-      for (const rp of rawPayloads) {
-        const r = await postSlackWebhook(s.slackWebhook, { ...rp, unfurl_links: false, unfurl_media: false });
-        if (!r.ok) return r;
+      const startRaw = item.rawSentParts || 0;
+      for (let i = startRaw; i < rawPayloads.length; i++) {
+        await paceDelay(i - startRaw + 1);
+        const r = await postSlackWebhook(s.slackWebhook, { ...rawPayloads[i], unfurl_links: false, unfurl_media: false });
+        if (!r.ok) return { ...r, sentParts: payloads.length, rawSentParts: i };
       }
     }
     return { ok: true };
@@ -762,8 +794,8 @@ async function deliver(item, s) {
 
   if (!s.slackToken || !s.slackChannel) return { setup: 'no_config' };
 
-  let threadTs = null;
-  if (item.parentId && s.threadReplies) {
+  let threadTs = item.rootTs || null;
+  if (!threadTs && item.parentId && s.threadReplies) {
     const { slackThreads = {}, outboxDead = [] } = await chrome.storage.local.get(['slackThreads', 'outboxDead']);
     if (slackThreads[item.parentId]) threadTs = slackThreads[item.parentId];
     else if (outboxDead.some((d) => d.highlightId === item.parentId)) return { fatal: 'parent_failed' };
@@ -775,10 +807,12 @@ async function deliver(item, s) {
   }
 
   let rootTs = threadTs;
-  for (let i = 0; i < payloads.length; i++) {
+  const startPart = item.sentParts || 0;
+  for (let i = startPart; i < payloads.length; i++) {
+    await paceDelay(i - startPart);
     const body = { ...payloads[i], unfurl_links: false, unfurl_media: false, ...(rootTs ? { thread_ts: rootTs } : {}) };
     const r = await postSlackBot(s, body);
-    if (!r.ok) return r;
+    if (!r.ok) return { ...r, sentParts: i, rootTs };
     if (i === 0 && r.ts) {
       if (!rootTs) rootTs = r.ts;
       if (item.kind === 'highlight' && item.highlightId) {
@@ -791,22 +825,26 @@ async function deliver(item, s) {
     }
   }
 
-  if (item.fullMarkdown && s.sendFullContentToSlack !== false) {
+  if (fullMarkdown && s.sendFullContentToSlack !== false) {
     let uploaded = false;
-    try {
-      const upRes = await uploadSlackMarkdownFile(s, rootTs, item);
-      uploaded = !!upRes.ok;
-    } catch { uploaded = false; }
+    if (!item.rawSentParts) {
+      try {
+        const upRes = await uploadSlackMarkdownFile(s, rootTs, item, fullMarkdown);
+        uploaded = !!upRes.ok;
+      } catch { uploaded = false; }
+    }
     if (!uploaded) {
       const link = pageLink(item.page);
       const rawPayloads = splitBlocksIntoPayloads(
         `📄 *Полный контент страницы* · ${link}`,
         `Полный контент: ${item.page?.title || item.page?.url || ''}`,
-        chunk(escSlack(item.fullMarkdown))
+        chunk(escSlack(fullMarkdown))
       );
-      for (const rp of rawPayloads) {
-        const r = await postSlackBot(s, { ...rp, unfurl_links: false, unfurl_media: false, ...(rootTs ? { thread_ts: rootTs } : {}) });
-        if (!r.ok) return r;
+      const startRaw = item.rawSentParts || 0;
+      for (let i = startRaw; i < rawPayloads.length; i++) {
+        await paceDelay(i - startRaw + 1);
+        const r = await postSlackBot(s, { ...rawPayloads[i], unfurl_links: false, unfurl_media: false, ...(rootTs ? { thread_ts: rootTs } : {}) });
+        if (!r.ok) return { ...r, sentParts: payloads.length, rootTs, rawSentParts: i };
       }
     }
   }
@@ -853,16 +891,25 @@ async function flushOnce() {
       if (r.defer) {
         ob[idx].lastError = 'waiting for parent thread';
         ob[idx].nextAt = Date.now() + 30000;
-      } else if (r.ok) ob.splice(idx, 1);
-      else if (r.setup) {
+      } else if (r.ok) {
+        if (ob[idx].fullMdId) IDB.deleteBlob(ob[idx].fullMdId).catch(() => {});
+        ob.splice(idx, 1);
+      } else if (r.setup) {
+        if (r.sentParts != null) ob[idx].sentParts = r.sentParts;
+        if (r.rawSentParts != null) ob[idx].rawSentParts = r.rawSentParts;
+        if (r.rootTs) ob[idx].rootTs = r.rootTs;
         ob[idx].lastError = `paused: ${r.setup}. Fix Slack settings, then press Retry.`;
         ob[idx].nextAt = Date.now() + 10 * 60 * 1000;
       } else if (r.fatal || ob[idx].attempts >= 7) {
+        if (ob[idx].fullMdId) IDB.deleteBlob(ob[idx].fullMdId).catch(() => {});
         const dead = st.outboxDead || [];
         dead.push({ ...ob[idx], error: r.fatal || r.retry });
         ob.splice(idx, 1);
         await chrome.storage.local.set({ outboxDead: dead.slice(-500) });
       } else {
+        if (r.sentParts != null) ob[idx].sentParts = r.sentParts;
+        if (r.rawSentParts != null) ob[idx].rawSentParts = r.rawSentParts;
+        if (r.rootTs) ob[idx].rootTs = r.rootTs;
         ob[idx].attempts += 1;
         ob[idx].lastError = r.retry || 'rate limited';
         ob[idx].nextAt = Date.now() + 1000 * (r.retryAfter || Math.min(300, 2 ** ob[idx].attempts * 5));
@@ -1110,6 +1157,8 @@ chrome.runtime.onMessage.addListener((msg, sender, reply) => {
       case 'outboxDrop':
         await withLock(async () => {
           const { outbox = [] } = await chrome.storage.local.get('outbox');
+          const dropped = outbox.find((x) => x.qid === msg.qid);
+          if (dropped?.fullMdId) IDB.deleteBlob(dropped.fullMdId).catch(() => {});
           await chrome.storage.local.set({ outbox: outbox.filter((x) => x.qid !== msg.qid) });
         });
         return reply({ ok: true });
@@ -1125,6 +1174,9 @@ chrome.runtime.onMessage.addListener((msg, sender, reply) => {
           await chrome.storage.local.set({ outbox });
         });
         flush();
+        chrome.tabs.query({}).then((tabs) => {
+          for (const t of tabs) if (t.id) chrome.tabs.sendMessage(t.id, { type: 'settingsUpdated' }).catch(() => {});
+        }).catch(() => {});
         return reply({ ok: true });
       case 'outboxRetry':
         await withLock(async () => {
@@ -1138,6 +1190,7 @@ chrome.runtime.onMessage.addListener((msg, sender, reply) => {
         return reply({ ok: true });
       case 'outboxClear':
         await withLock(() => chrome.storage.local.set({ outbox: [], outboxDead: [] }));
+        IDB.clearBlobs().catch(() => {});
         return reply({ ok: true });
       default:
         return reply({ ok: false });

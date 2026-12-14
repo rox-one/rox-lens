@@ -16,7 +16,8 @@
     mindmap: { label: 'Карта', key: 'KeyM' },
     overview: { label: 'Обзор', key: 'KeyO' },
     page: { label: 'Сводка страницы' },
-    ask: { label: 'Ответ' }
+    ask: { label: 'Ответ' },
+    daily: { label: 'Саммари за день' }
   };
   const KEY_TO_MODE = Object.fromEntries(Object.entries(MODES).filter(([, v]) => v.key).map(([m, v]) => [v.key, m]));
   const WIDTH_MIN = S.WIDTH_MIN || 380;
@@ -379,6 +380,12 @@
   .body h5{margin:10px 0 3px;font-size:calc(var(--main-pt) * 0.95);font-weight:600;color:var(--strong)}
   .body h4:first-child{margin-top:2px}
   .rx-sec{margin-bottom:14px}
+  .rx-sec-head{display:flex;align-items:center;gap:6px;margin:14px 0 4px}
+  .rx-sec:first-child .rx-sec-head{margin-top:2px}
+  .rx-sec-head h4{margin:0!important}
+  .rx-sec-badge{font-size:10.5px;color:var(--muted);font-weight:400;line-height:1}
+  .rx-sec-retry{all:unset;cursor:pointer;font-size:11px;padding:1px 6px;border-radius:5px;border:1px solid rgba(var(--ink),.18);color:var(--strong);background:rgba(var(--ink),.06)}
+  .rx-sec-retry:hover{background:var(--acc-soft)}
   .rx-inline-btn{all:unset;display:inline-flex;align-items:center;gap:4px;margin:4px 0 4px 6px;padding:2px 8px;border-radius:6px;
     border:1px solid rgba(var(--ink),.16);background:rgba(var(--ink),.06);color:var(--fg);font:500 11px/16px ${SANS};cursor:pointer}
   .rx-inline-btn:hover{background:var(--acc-soft);color:var(--strong)}
@@ -626,8 +633,24 @@
     toast('Собираю саммари за день…', 2000);
     try {
       const res = await chrome.runtime.sendMessage({ type: 'buildDailySummary' });
-      if (res?.ok) toast(`Саммари за ${res.date} сохранено (${res.pagesCount} стр.)`, 3200);
-      else toast(res?.error || 'Не удалось собрать саммари', 3200);
+      if (res?.ok) {
+        toast(`Саммари за ${res.date} сохранено (${res.pagesCount} стр.)`, 3200);
+        if (res.summaryMd) {
+          show(true);
+          const card = makeCard('daily', `Саммари за ${res.date} (${res.pagesCount} стр.)`, null, null);
+          card.text = res.summaryMd;
+          card.parts = [res.summaryMd];
+          card.titles = [''];
+          const g = new Map();
+          setHTML(card.body, `<div class="cols solo"><div class="col main">${md(res.summaryMd, g)}</div></div>`);
+          card.body.classList.remove('cursor');
+          card.el.querySelector('.bar')?.remove();
+          card.status.textContent = `готово · Obsidian ✓`;
+          card.done = true;
+        }
+      } else {
+        toast(res?.error || 'Не удалось собрать саммари', 3200);
+      }
     } catch { toast(RELOAD_HINT); }
   }
 
@@ -1396,9 +1419,13 @@
       const renderSec = (i, rawSrc, title) => {
         const secEl = card.body.querySelector(`.rx-sec[data-sec="${i}"]`);
         if (!secEl) return;
-        const head = title ? `<h4>${esc(title)}</h4>` : '';
+        const isFailed = Array.isArray(card.failed) && card.failed.includes(i);
+        const badgeIcon = isFailed ? '⚠️' : (finished[i] ? '✓' : (rawSrc ? '✍️' : '⏳'));
+        const head = title
+          ? `<div class="rx-sec-head"><h4>${esc(title)}</h4><span class="rx-sec-badge" title="Статус потока">${badgeIcon}</span>${isFailed ? `<button type="button" class="rx-sec-retry" data-sec-retry="${i}" title="Повторить этот раздел">↻ Повторить</button>` : ''}</div>`
+          : '';
         const cleaned = rawSrc ? take(rawSrc, title) : '';
-        const stateKey = `${finished[i]}::${cleaned}`;
+        const stateKey = `${finished[i]}::${isFailed}::${cleaned}`;
         if (lastSecSrc[i] !== stateKey) {
           lastSecSrc[i] = stateKey;
           if (!rawSrc) {
@@ -1407,6 +1434,19 @@
             setHTML(secEl, head + md(cleaned, glossary));
             if (mode === 'page' && (i === 2 || i === 3)) enhanceSectionActions(secEl, card);
           }
+          const retryBtn = secEl.querySelector('[data-sec-retry]');
+          retryBtn?.addEventListener('click', (ev) => {
+            ev.stopPropagation();
+            const r = card.req;
+            if (!r) return;
+            card.port?.disconnect();
+            card.port = null;
+            run(r.mode, r.selection, r.context, r.highlightId, {
+              range: card.range, card: r.card, pinnedCard: r.pinnedCard, pageSummary: r.pageSummary,
+              chatHistory: r.chatHistory, bundle: currentPageBundle || r.bundle,
+              fresh: true, auto: r.auto, reuse: card, subset: [i]
+            });
+          });
         } else if (rawSrc) {
           // Still collect glossary & notes even if section unchanged
           md(cleaned, glossary);
@@ -1535,10 +1575,12 @@
         for (const i of failed) if (finished[i] !== undefined) finished[i] = false;
         card.titles = titles; card.parts = parts; card.finished = finished;
         if (failed.length) {
+          lastSecSrc.length = 0;
+          paintNow();
           const names = failed.map((i) => titles[i] || `раздел ${i + 1}`).join(', ');
           const errP = document.createElement('p');
           errP.className = 'err';
-          errP.textContent = `Не удалось: ${names}. Нажмите «Заново».`;
+          errP.textContent = `Не удалось: ${names}. Нажмите «Заново» или ↻ рядом с разделом.`;
           card.body.appendChild(errP);
         }
         card.body.classList.remove('cursor');
@@ -1755,10 +1797,12 @@
   }
 
   const SKIP_HOSTS = /(^|\.)(mail\.google|docs\.google|calendar\.google|meet\.google|drive\.google|app\.slack|web\.whatsapp|web\.telegram|figma)\.com$/;
+  const SEARCH_HOSTS = /(^|\.)(google|bing|duckduckgo|yandex|search\.yahoo|ya)\./i;
   let autoDoneFor = '';
+  let visHooked = false;
   function eligibleForSummary() {
     if (SKIP_HOSTS.test(location.hostname)) return false;
-    if (/[?&](q|query|search)=/.test(location.search) && /search|google|bing|duckduckgo|yandex/.test(location.href)) return false;
+    if (/[?&](q|query|search|text)=/.test(location.search) && SEARCH_HOSTS.test(location.hostname)) return false;
     if (document.querySelector('input[type=password]')) return false;
     const len = currentPageBundle?.mainPage?.markdown?.length || pageText().length;
     return len >= 1500;
@@ -1767,9 +1811,19 @@
   async function initPageFlow({ waitStable = true } = {}) {
     if (waitStable) await waitForDomStable(350, 1400);
     const bundle = await refreshPageBundle({ crawl: true });
-    if (ui.autoSummary && autoDoneFor !== location.href && document.visibilityState === 'visible' && eligibleForSummary()) {
-      autoDoneFor = location.href;
-      run('page', bundle.mainPage.markdown, '', null, { auto: true, bundle });
+    if (ui.autoSummary && autoDoneFor !== location.href && eligibleForSummary()) {
+      if (document.visibilityState === 'visible') {
+        autoDoneFor = location.href;
+        run('page', bundle.mainPage.markdown, '', null, { auto: true, bundle });
+      } else if (!visHooked) {
+        visHooked = true;
+        document.addEventListener('visibilitychange', function onVis() {
+          if (document.visibilityState !== 'visible') return;
+          document.removeEventListener('visibilitychange', onVis);
+          visHooked = false;
+          initPageFlow({ waitStable: false });
+        });
+      }
     }
   }
 
@@ -1887,5 +1941,6 @@
   chrome.runtime.onMessage.addListener((msg) => {
     if (msg.type === 'toggle') show(!visible);
     else if (msg.type === 'command') command(msg.mode);
+    else if (msg.type === 'settingsUpdated') applySettings();
   });
 })();

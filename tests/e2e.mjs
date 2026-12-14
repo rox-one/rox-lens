@@ -4,9 +4,12 @@ import http from 'node:http';
 const EXT = new URL('..', import.meta.url).pathname;
 const OUT = new URL('.', import.meta.url).pathname;
 const hooks = [];
+const slackBotCalls = [];
 const llmCalls = [];
 const obsidianWrites = [];
 const auditPosts = [];
+let failSlackFileUpload = false;
+let slackTsSeq = 1000;
 
 const ANSWER = '<think>hidden</think>## TL;DR\nCaching keeps **hot data** close: ++a cache is a faster copy of slow data++.\n==Latency drops== and [[abbr:TTL|time to live]] bounds *freshness*. A [[term:cache entry|stored value plus its expiry]] lives in [[entity:Redis|in-memory store]] and [[term:Redis|in-memory store]] behind `GET /users`. Plain [[term:latency]] stays plain.\n>> Margin note: TTL is the number of seconds a value stays valid.\n[[hl:green|Measured: 40 ms instead of 400 ms]]\n## Examples\n- Redis in front of Postgres\n  - TTL 60s\n- CDN for images\n';
 
@@ -90,6 +93,7 @@ const server = http.createServer((req, res) => {
         <main>
           <h1>Docs Intro</h1>
           ${para.repeat(12)}
+          <p>Plain text raw reference URL: https://raw-url.example.org/spec for crawler coverage.</p>
           <p>Source code at <a href="https://github.com/rox-one/rox-lens">rox-one/rox-lens</a> and docs at <a href="https://docs.example.com/guide">Guide</a>.</p>
         </main>
       </body></html>`);
@@ -136,6 +140,30 @@ const server = http.createServer((req, res) => {
       return res.end('data: [DONE]\n\n');
     }
     if (u.pathname === '/hook') { hooks.push(JSON.parse(body)); return res.end('ok'); }
+    if (u.pathname === '/slack-api/chat.postMessage') {
+      const payload = JSON.parse(body);
+      const ts = `${++slackTsSeq}.000100`;
+      slackBotCalls.push({ op: 'postMessage', ts, payload });
+      res.setHeader('Content-Type', 'application/json');
+      return res.end(JSON.stringify({ ok: true, ts }));
+    }
+    if (u.pathname === '/slack-api/files.getUploadURLExternal') {
+      res.setHeader('Content-Type', 'application/json');
+      if (failSlackFileUpload) return res.end(JSON.stringify({ ok: false, error: 'missing_scope' }));
+      const fid = `F${++slackTsSeq}`;
+      slackBotCalls.push({ op: 'getUploadURLExternal', fid, body });
+      return res.end(JSON.stringify({ ok: true, upload_url: `${BASE}/slack-upload/${fid}`, file_id: fid }));
+    }
+    if (u.pathname.startsWith('/slack-upload/')) {
+      slackBotCalls.push({ op: 'uploadBytes', path: u.pathname, len: body.length, hasRaw: body.includes('ARCH_SUBPAGE_TOKEN') || body.length > 0 });
+      return res.end('ok');
+    }
+    if (u.pathname === '/slack-api/files.completeUploadExternal') {
+      const payload = JSON.parse(body);
+      slackBotCalls.push({ op: 'completeUploadExternal', payload });
+      res.setHeader('Content-Type', 'application/json');
+      return res.end(JSON.stringify({ ok: true, files: payload.files }));
+    }
     res.statusCode = 404;
     res.end();
   });
@@ -187,17 +215,20 @@ try {
       crawlingSection: !!document.getElementById('crawling'),
       formattingGuide: !!document.getElementById('formatting-guide'),
       exportAuditBtn: !!document.getElementById('exportAuditLog'),
-      buildDailyBtn: !!document.getElementById('buildDailySummary')
+      buildDailyBtn: !!document.getElementById('buildDailySummary'),
+      copySymlinkBtn: !!document.getElementById('copySymlink'),
+      symlinkCmd: document.getElementById('symlinkCmd')?.textContent || ''
     };
   });
   await opt.screenshot({ path: `${OUT}/options.png` });
   await opt.close();
 
-  check('options page prefills Rox/Slack and displays Obsidian, Subpages, Audit & Formatting Guide sections',
+  check('options page prefills Rox/Slack and displays Obsidian, Subpages, Audit, Formatting Guide & symlink copy',
     prefill.preset === 'https://api.rox.one/v1' && prefill.baseUrl === 'https://api.rox.one/v1' &&
     prefill.lang === 'ru' && prefill.saveOverlay && prefill.obsidianSection && prefill.symlinkHint &&
-    prefill.crawlingSection && prefill.formattingGuide && prefill.exportAuditBtn && prefill.buildDailyBtn,
-    JSON.stringify({ symlink: prefill.symlinkHint, obs: prefill.obsidianSection, guide: prefill.formattingGuide }));
+    prefill.crawlingSection && prefill.formattingGuide && prefill.exportAuditBtn && prefill.buildDailyBtn &&
+    prefill.copySymlinkBtn && prefill.symlinkCmd.includes('ln -s ~/Downloads/RoxLens-Obsidian'),
+    JSON.stringify({ symlink: prefill.symlinkHint, copyBtn: prefill.copySymlinkBtn, cmd: prefill.symlinkCmd }));
 
   await sw.evaluate((base) => chrome.storage.local.set({
     settings: {
@@ -530,28 +561,37 @@ try {
   await page.mouse.move(ssePos.x, ssePos.y, { steps: 3 });
   const sseTipShown = await waitFor(() => shadow(`r.querySelector('#lens-tip').classList.contains('on')`), 2500);
   const sseTipHtml = await shadow(`r.querySelector('#lens-tip').textContent`);
+  const sseTipBox = await shadow(`(() => { const b = r.querySelector('#lens-tip').getBoundingClientRect(); return { x: b.x + b.width / 2, y: b.y + b.height / 2, hasCopy: !!r.querySelector('#lens-tip .tip-copy') }; })()`);
+  // Moving pointer onto the tooltip itself keeps it open so the user can read/scroll/copy it
+  await page.mouse.move(sseTipBox.x, sseTipBox.y, { steps: 3 });
+  await page.waitForTimeout(300);
+  const stayedOpenOnTip = await shadow(`r.querySelector('#lens-tip').classList.contains('on')`);
   await page.mouse.move(4, 4);
   await waitFor(() => shadow(`!r.querySelector('#lens-tip').classList.contains('on')`), 2000);
-  check('hovering auto-linked abbreviation displays 3-block Russian explanation',
-    sseTipShown && /Что это значит/.test(sseTipHtml) && /Нахрена это нужно/.test(sseTipHtml) && /Почему важно/.test(sseTipHtml),
+  check('hovering auto-linked abbreviation displays 3-block Russian explanation & stays open when hovering tooltip',
+    sseTipShown && sseTipBox.hasCopy && stayedOpenOnTip && /Что это значит/.test(sseTipHtml) && /Нахрена это нужно/.test(sseTipHtml) && /Почему важно/.test(sseTipHtml),
     sseTipHtml.trim().slice(0, 120));
 
-  check('Entities & URLs spoiler contains merged entities, all URLs, and valid JSON schema',
+  check('Entities & URLs spoiler contains merged entities, all URLs (incl. raw text URL), and valid JSON schema',
     /Сущности \(\d+\) и все URL страницы \(\d+\)/.test(docsCard.spoilerSummary) &&
     Array.isArray(docsCard.jsonObj?.entities) && docsCard.jsonObj.entities.some((e) => e.name === 'rox-one/rox-lens') &&
-    docsCard.jsonObj.urls.some((u) => u.url === 'https://github.com/rox-one/rox-lens'),
+    docsCard.jsonObj.urls.some((u) => u.url === 'https://github.com/rox-one/rox-lens') &&
+    docsCard.jsonObj.urls.some((u) => u.url === 'https://raw-url.example.org/spec'),
     docsCard.spoilerSummary);
 
   // Obsidian REST API writes: page note, _Domain_Index.md, _Daily_Index.md
   const pageNoteWrite = obsidianWrites.slice(obsBeforePage).find((w) => /RoxLens\/\d{4}-\d{2}-\d{2}\/127\.0\.0\.1\/\d{2}-\d{2}_docs-intro\.md$/.test(w.path));
   const domainIdxWrite = obsidianWrites.slice(obsBeforePage).find((w) => /_Domain_Index\.md$/.test(w.path));
   const dailyIdxWrite = obsidianWrites.slice(obsBeforePage).find((w) => /_Daily_Index\.md$/.test(w.path));
-  check('Obsidian auto-saves YYYY-MM-DD/domain/HH-mm_slug.md, _Domain_Index.md, _Daily_Index.md with frontmatter & callouts',
+  check('Obsidian auto-saves YYYY-MM-DD/domain/HH-mm_slug.md, _Domain_Index.md, _Daily_Index.md with callouts, footnotes & clean notes',
     !!pageNoteWrite && !!domainIdxWrite && !!dailyIdxWrite &&
     pageNoteWrite.auth === 'Bearer obs-test-key' &&
     /visit_count: 1/.test(pageNoteWrite.body) &&
     /> \[!abstract\]/.test(pageNoteWrite.body) &&
     /> \[!question\]/.test(pageNoteWrite.body) &&
+    /SSE\^\[Что это:/.test(pageNoteWrite.body) &&
+    !/^> >>/m.test(pageNoteWrite.body) &&
+    /Заметки на полях/.test(pageNoteWrite.body) &&
     /Что это:/.test(pageNoteWrite.body) &&
     /ARCH_SUBPAGE_TOKEN/.test(pageNoteWrite.body),
     `note=${pageNoteWrite?.path}`);
@@ -575,12 +615,13 @@ try {
   const zWritten = await waitFor(() => obsidianWrites.slice(obsZBefore).some((w) => /Zettelkasten\//.test(w.path)), 5000);
   check('1-click Zettelkasten button saves atomic note to Obsidian', zWritten);
 
-  // 1-click Daily Summary button in header
+  // 1-click Daily Summary button in header saves file AND renders a card in overlay
   const obsDayBefore = obsidianWrites.length;
   const dayBtn = await center('.hbtn-txt[data-act=daily]');
   await page.mouse.click(dayBtn.x, dayBtn.y);
   const dayWritten = await waitFor(() => obsidianWrites.slice(obsDayBefore).some((w) => /_Daily_Summary\.md$/.test(w.path)), 8000);
-  check('Daily Summary button generates YYYY-MM-DD/_Daily_Summary.md in Obsidian', dayWritten);
+  const dayCardRendered = await waitFor(() => shadow(`r.querySelector('.card .meta b')?.textContent === 'Саммари за день'`), 4000);
+  check('Daily Summary button generates YYYY-MM-DD/_Daily_Summary.md and renders summary card in panel', dayWritten && dayCardRendered);
 
   // Full Audit Log in IDB + HTTP webhook + Slack auto-summary + full content
   await waitFor(() => auditPosts.length > auditBeforePage, 5000);
@@ -637,8 +678,8 @@ try {
   }, 5000);
   check('SPA history.pushState route change detected and re-extracted to IDB', spaUpdated);
 
-  // D: Service worker unit checks (zero truncation chunking, Obsidian downloads data URL, cleanSection, cacheKey, defer/fatal)
-  const swChecks = await sw.evaluate(async () => {
+  // D: Service worker unit checks (zero truncation chunking, Bot threading + File Upload API + Fallback, Obsidian downloads data URL, IDB outbox blobs)
+  const swChecks = await sw.evaluate(async (base) => {
     const cleanRes = [
       cleanSection('## Главное\nBody', 'Главное'),
       cleanSection('**Главное:**\nBody', 'Главное'),
@@ -652,8 +693,37 @@ try {
     });
     const dlUrl = RoxLensObsidian.buildDownloadUrl('# Привет Obsidian\nТест');
     const k1 = await cacheKey(await getSettings(), { mode: 'quick', selection: 'abc', context: 'ctx', page: { url: 'http://x/' } });
-    return { cleanRes, mrOut, partCount: hugePayloads.length, hasTrunc: JSON.stringify(hugePayloads).includes('truncated'), part1Text: hugePayloads[0]?.text, dlUrl, k1 };
-  });
+
+    // Bot mode multi-part threading + File Upload API
+    const botRes = await deliver({
+      kind: 'overlay', mode: 'page',
+      text: ('PartChunk ' + 'y'.repeat(2700) + '\n\n').repeat(50),
+      source: 's', page: { url: `${base}/docs/intro`, title: 'Bot Docs' },
+      fullMarkdown: '# Full Bot Markdown\nARCH_SUBPAGE_TOKEN'
+    }, { slackMode: 'bot', slackApiBase: `${base}/slack-api`, slackToken: 'xoxb-test', slackChannel: 'C123', sendFullContentToSlack: true, threadReplies: true });
+
+    return { cleanRes, mrOut, partCount: hugePayloads.length, hasTrunc: JSON.stringify(hugePayloads).includes('truncated'), part1Text: hugePayloads[0]?.text, dlUrl, k1, botRes };
+  }, BASE);
+  // Test fallback to thread chunks when File Upload API fails
+  failSlackFileUpload = true;
+  const botFallbackRes = await sw.evaluate(async (base) => {
+    return deliver({
+      kind: 'overlay', mode: 'page',
+      text: 'Short summary',
+      source: 's', page: { url: `${base}/docs/intro`, title: 'Bot Fallback' },
+      fullMarkdown: '# Fallback Markdown\nFULL_FALLBACK_TOKEN'
+    }, { slackMode: 'bot', slackApiBase: `${base}/slack-api`, slackToken: 'xoxb-test', slackChannel: 'C123', sendFullContentToSlack: true, threadReplies: true });
+  }, BASE);
+  failSlackFileUpload = false;
+
+  const botMsgs = slackBotCalls.filter((c) => c.op === 'postMessage');
+  const botUploads = slackBotCalls.filter((c) => c.op === 'completeUploadExternal');
+  const hasThreadedPart2 = botMsgs.some((m) => /\[Часть 2\/\d+\]/.test(m.payload.text) && !!m.payload.thread_ts);
+  const hasFallbackChunkInThread = botMsgs.some((m) => m.payload.text.includes('Полный контент') && !!m.payload.thread_ts && JSON.stringify(m.payload.blocks).includes('FULL_FALLBACK_TOKEN'));
+  check('sw Slack Bot mode threads multi-part messages, uploads .md file with thread_ts, and falls back to thread chunks',
+    swChecks.botRes?.ok && botFallbackRes?.ok && hasThreadedPart2 && botUploads.length >= 1 && !!botUploads[0].payload.thread_ts && hasFallbackChunkInThread,
+    JSON.stringify({ msgs: botMsgs.length, uploads: botUploads.length, threaded2: hasThreadedPart2, fallback: hasFallbackChunkInThread }));
+
   check('sw zero-truncation buildPayloads splits huge overlays into [Часть 1/N]..[Часть N/N] with zero truncation',
     swChecks.partCount >= 2 && !swChecks.hasTrunc && /\[Часть 1\/\d+\]/.test(swChecks.part1Text),
     `parts=${swChecks.partCount} title=${swChecks.part1Text}`);
@@ -664,7 +734,8 @@ try {
     swChecks.cleanRes[0] === 'Body' && swChecks.cleanRes[1] === 'Body' && swChecks.cleanRes[2] === 'plain body' &&
     swChecks.mrOut.includes('*жирно*') && swChecks.mrOut.includes('⚠️ *риск*'));
 
-  // E: Options queue pause, auto-flush on save, and drop
+  // E: Options queue pause, auto-flush on save, and drop (drain prior outbox items first)
+  await waitFor(() => sw.evaluate(async () => (await chrome.storage.local.get('outbox')).outbox?.length === 0), 15000);
   await sw.evaluate(async (base) => {
     const st = (await chrome.storage.local.get('settings')).settings || {};
     await chrome.storage.local.set({ settings: { ...st, slackMode: 'webhook', slackWebhook: `${base}/missing`, sendOverlays: true, sendHighlights: true } });
@@ -685,7 +756,8 @@ try {
   await opt2.click('#save');
   const flushedOk = await waitFor(() => sw.evaluate(async () => (await chrome.storage.local.get('outbox')).outbox?.length === 0), 15000);
   await opt2.close();
-  check('queue: webhook 404 pauses highlight and saving fixed webhook auto-flushes', pausedOk && flushedOk && hooks.length === hooksQ + 1);
+  check('queue: webhook 404 pauses highlight and saving fixed webhook auto-flushes', pausedOk && flushedOk && hooks.length === hooksQ + 1,
+    `paused=${pausedOk} flushed=${flushedOk} hooks +${hooks.length - hooksQ}`);
 
   // F: Prefetch + join (ensure panel is hidden so drag across #p stays on the page)
   await sw.evaluate(async () => { await chrome.storage.local.set({ overlayOpen: false }); });

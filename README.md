@@ -91,4 +91,4 @@ Requires `npm i` (`playwright`):
 ```bash
 node tests/e2e.mjs
 ```
-Runs Chromium with the unpacked extension against a local fake LLM, Slack webhook, Obsidian Local REST API, and Audit webhook server, verifying all 59 checks covering extraction, SPA routes, subpage crawl, 5-stream synthesis, auto-linker & 3-block tooltips, pointer-events & `.is-folded` clickability, zero-truncation Slack, Obsidian daily/domain sync + Zettelkasten + daily summary, full-context chat, and backward-compatible hotkeys/highlights/queue flows.
+Runs Chromium with the unpacked extension against a local fake LLM, Slack webhook, Slack Bot API, Obsidian Local REST API, and Audit webhook server, verifying all 60 checks covering extraction, SPA routes, subpage crawl, 5-stream synthesis, auto-linker & 3-block tooltips, pointer-events & `.is-folded` clickability, zero-truncation Slack, Obsidian daily/domain sync + Zettelkasten + daily summary, full-context chat, and backward-compatible hotkeys/highlights/queue flows.

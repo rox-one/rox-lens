@@ -59,6 +59,15 @@ function syncObsidianBoxes() {
   const mode = $('obsidianMode').value;
   $('obsDownloadsBox').classList.toggle('hide', mode !== 'downloads');
   $('obsRestBox').classList.toggle('hide', mode !== 'rest');
+  syncSymlinkCmd();
+}
+
+function syncSymlinkCmd() {
+  const cmdEl = $('symlinkCmd');
+  if (!cmdEl) return;
+  const sub = ($('obsidianSubfolder')?.value || 'RoxLens-Obsidian').trim() || 'RoxLens-Obsidian';
+  const vaultFolder = ($('obsidianVaultFolder')?.value || 'RoxLens').trim() || 'RoxLens';
+  cmdEl.textContent = `ln -s ~/Downloads/${sub} ~/Path/To/Your/Vault/${vaultFolder}`;
 }
 
 function syncPreset() {
@@ -139,6 +148,15 @@ $('preset').addEventListener('change', () => { if ($('preset').value !== 'custom
 $('baseUrl').addEventListener('input', syncPreset);
 $('slackMode').addEventListener('change', syncSlackBoxes);
 $('obsidianMode').addEventListener('change', syncObsidianBoxes);
+$('obsidianSubfolder')?.addEventListener('input', syncSymlinkCmd);
+$('obsidianVaultFolder')?.addEventListener('input', syncSymlinkCmd);
+$('copySymlink')?.addEventListener('click', () => {
+  const txt = $('symlinkCmd')?.textContent || '';
+  navigator.clipboard.writeText(txt).then(
+    () => setOut($('symlinkOut'), true, 'Скопировано'),
+    () => setOut($('symlinkOut'), false, 'Не удалось скопировать')
+  );
+});
 $('slackWebhook').addEventListener('input', () => { hookTouched = true; });
 $('save').addEventListener('click', () => save());
 $('saveOverlay').addEventListener('click', () => save($('saveOverlayOut')));
