@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Rox Lens",
-  "version": "0.6.0",
+  "version": "0.6.1",
   "description": "Keyboard-driven AI overlay: full-page & subpage intelligence, 5-stream synthesis, rich hover glossary, Slack full logging, and automatic Obsidian vault sync.",
   "permissions": ["storage", "contextMenus", "alarms", "scripting", "activeTab", "unlimitedStorage", "downloads"],
   "host_permissions": [
@@ -20,7 +20,7 @@
   ],
   "background": { "service_worker": "background.js" },
   "content_scripts": [
-    { "matches": ["<all_urls>"], "js": ["lib/shared.js", "lib/extractor.js", "content.js"], "run_at": "document_idle" }
+    { "matches": ["<all_urls>"], "js": ["lib/shared.js", "lib/extractor.js", "content.js"], "run_at": "document_end" }
   ],
   "web_accessible_resources": [
     { "resources": ["icons/logo64.png", "fonts/inter-variable.woff2"], "matches": ["<all_urls>"] }

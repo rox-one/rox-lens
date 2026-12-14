@@ -79,10 +79,11 @@
 <h2 id="crawling">Сбор контента и подстраниц</h2>
 <div class="muted">100% текста страницы (включая закрытые <code>&lt;details&gt;</code>, неактивные вкладки, таблицы и блоки кода) сохраняется в IndexedDB без обрезки.</div>
 <div class="row">
-  <div><label for="maxContextChars">Максимум контекста в LLM, символов (до 500 000)</label><input id="maxContextChars" type="number" min="4000" max="500000" step="5000"></div>
-  <div><label for="maxSubpages">Лимит подстраниц на домен/раздел</label><input id="maxSubpages" type="number" min="0" max="60" step="1"></div>
+  <div><label for="maxContextChars">Максимум контекста для Чата, символов (до 500 000)</label><input id="maxContextChars" type="number" min="4000" max="500000" step="5000"></div>
+  <div><label for="summaryContextChars">Бюджет контекста для 5-потоковой сводки, символов</label><input id="summaryContextChars" type="number" min="8000" max="400000" step="4000"></div>
 </div>
-<label class="check"><input id="autoCrawlSubpages" type="checkbox"> Автоматически собирать подстраницы и разделы из навигации (пул concurrency = 3 + кэш в IndexedDB)</label>
+<div><label for="maxSubpages">Лимит подстраниц на домен/раздел</label><input id="maxSubpages" type="number" min="0" max="60" step="1"></div>
+<label class="check"><input id="autoCrawlSubpages" type="checkbox"> Автоматически собирать подстраницы и разделы из навигации (пул concurrency = 6 + кэш в IndexedDB)</label>
 
 <h2>Ответы</h2>
 <label for="language">Язык</label>
@@ -147,14 +148,14 @@
 <ul id="queueList" style="font-size:12.5px;padding-left:18px"></ul>
 
 <h2 id="overlay">Панель</h2>
-<div class="muted">Ответы идут в две колонки (70% / 30%): основной текст и заметки/термины на полях — по умолчанию 10 pt и 8 pt. Все аббревиатуры и сложные термины автоматически подчёркиваются пунктиром с 3-блочным русским разбором при наведении.</div>
+<div class="muted">Ответы идут в две колонки (62% / 38%): основной текст и заметки/термины на полях — по умолчанию 8,5 pt и 7,5 pt, ширина 760 px. Панель (за заголовок; двойной клик — возврат к краю) и свёрнутую кнопку можно свободно перетаскивать по всему экрану.</div>
 <div class="row">
   <div><label for="opacity">Непрозрачность фона (от 0,6 до 1)</label><input id="opacity" type="number" min="0.6" max="1" step="0.05"></div>
-  <div><label for="width">Ширина, px (или потяните внутренний край панели)</label><input id="width" type="number" min="380" max="900" step="10"></div>
+  <div><label for="width">Ширина, px (380–1280, или потяните край)</label><input id="width" type="number" min="380" max="1280" step="10"></div>
 </div>
 <div class="row">
-  <div><label for="mainPt">Размер основного текста, pt</label><input id="mainPt" type="number" min="8" max="16" step="0.5"></div>
-  <div><label for="sidePt">Размер заметок, pt</label><input id="sidePt" type="number" min="7" max="12" step="0.5"></div>
+  <div><label for="mainPt">Размер основного текста, pt (по умолч. 8,5)</label><input id="mainPt" type="number" min="7" max="16" step="0.5"></div>
+  <div><label for="sidePt">Размер заметок, pt (по умолч. 7,5)</label><input id="sidePt" type="number" min="6.5" max="12" step="0.5"></div>
 </div>
 <div class="row">
   <div><label for="theme">Тема</label>
@@ -170,7 +171,7 @@
     </select></div>
 </div>
 <label class="check"><input id="keysRequirePanel" type="checkbox"> Клавиши <kbd>q</kbd>/<kbd>w</kbd>/<kbd>d</kbd>/<kbd>b</kbd>/<kbd>m</kbd>/<kbd>o</kbd>/<kbd>s</kbd> работают только при открытой панели</label>
-<div style="margin-top:12px"><button id="saveOverlay" class="primary">Сохранить</button><span id="saveOverlayOut" class="out"></span></div>
+<div style="margin-top:12px"><button id="saveOverlay" class="primary">Сохранить</button><button id="resetPos" type="button">Сбросить позицию окна и кнопки</button><span id="saveOverlayOut" class="out"></span></div>
 
 <h2 id="formatting-guide">Стандарт форматирования ответов, карточек и заметок Obsidian</h2>
 <div class="guide-box">

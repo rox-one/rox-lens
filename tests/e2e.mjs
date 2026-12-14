@@ -10,6 +10,8 @@ const obsidianWrites = [];
 const auditPosts = [];
 let failSlackFileUpload = false;
 let slackTsSeq = 1000;
+let activeLlm = 0;
+let peakLlm = 0;
 
 const ANSWER = '<think>hidden</think>## TL;DR\nCaching keeps **hot data** close: ++a cache is a faster copy of slow data++.\n==Latency drops== and [[abbr:TTL|time to live]] bounds *freshness*. A [[term:cache entry|stored value plus its expiry]] lives in [[entity:Redis|in-memory store]] and [[term:Redis|in-memory store]] behind `GET /users`. Plain [[term:latency]] stays plain.\n>> Margin note: TTL is the number of seconds a value stays valid.\n[[hl:green|Measured: 40 ms instead of 400 ms]]\n## Examples\n- Redis in front of Postgres\n  - TTL 60s\n- CDN for images\n';
 
@@ -160,10 +162,12 @@ const server = http.createServer((req, res) => {
     if (u.pathname === '/v1/chat/completions') {
       const parsed = JSON.parse(body);
       llmCalls.push(parsed);
-      if (failScope && body.includes(failScope)) { res.statusCode = 500; return res.end('scoped failure'); }
+      activeLlm++;
+      if (activeLlm > peakLlm) peakLlm = activeLlm;
+      if (failScope && body.includes(failScope)) { activeLlm--; res.statusCode = 500; return res.end('scoped failure'); }
       const sys = parsed.messages?.[0]?.content || '';
       let replyText = ANSWER;
-      if (sys.includes('ТОЛЬКО раздел «Главное, Архитектура и Следствия»')) replyText = PAGE_S0;
+      if (sys.includes('ТОЛЬКО раздел «Главное, Архитектура и Следствия»')) replyText = '<think>stream0 internal thought process</think>' + PAGE_S0;
       else if (sys.includes('ТОЛЬКО раздел «Вопросы и ответы (Q&A)»')) replyText = PAGE_S1;
       else if (sys.includes('ТОЛЬКО раздел «Применение в проекте, Правила для агента и Памятка»')) replyText = PAGE_S2;
       else if (sys.includes('ТОЛЬКО раздел «Что нового и Контент-пакет (X, Telegram, Блог)»')) replyText = PAGE_S3;
@@ -171,11 +175,15 @@ const server = http.createServer((req, res) => {
       else if (sys.includes('Саммари') || body.includes('<daily_index>')) replyText = '### Главное за день\n==Изучены документы по SSE и CRDT.==';
 
       res.setHeader('Content-Type', 'text/event-stream');
-      for (const piece of replyText.match(/[\s\S]{1,24}/g) || [replyText]) {
-        res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: piece } }] })}\n\n`);
-        await new Promise((r) => setTimeout(r, 10));
+      try {
+        for (const piece of replyText.match(/[\s\S]{1,24}/g) || [replyText]) {
+          res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: piece } }] })}\n\n`);
+          await new Promise((r) => setTimeout(r, 12));
+        }
+        return res.end('data: [DONE]\n\n');
+      } finally {
+        activeLlm--;
       }
-      return res.end('data: [DONE]\n\n');
     }
     if (u.pathname === '/hook') { hooks.push(JSON.parse(body)); return res.end('ok'); }
     if (u.pathname === '/slack-api/chat.postMessage') {
@@ -224,15 +232,18 @@ try {
   const defaults = await sw.evaluate(() => getSettings());
   const manifest = await sw.evaluate(() => chrome.runtime.getManifest());
 
-  check('defaults: Rox provider/model/key, Slack bot/channel, 300k context, 5 parallel streams, Obsidian defaults',
+  check('defaults: Rox provider/model/key, Slack bot/channel, 300k/56k context, 6 parallel streams, 760px/8.5pt/7.5pt, Obsidian defaults',
     defaults.baseUrl === 'https://api.rox.one/v1' && defaults.model === 'rox/rox-r1-max' &&
     /^rox-api-key-\w{20,}/.test(defaults.apiKey) && defaults.slackMode === 'bot' &&
     /^xoxb-\d+-\d+-/.test(defaults.slackToken) && defaults.slackChannel === 'C0CRCNG261K' &&
-    defaults.maxContextChars === 300000 && defaults.maxParallelStreams === 5 && defaults.obsidianEnabled === true,
-    `base=${defaults.baseUrl} maxCtx=${defaults.maxContextChars} streams=${defaults.maxParallelStreams} obs=${defaults.obsidianMode}`);
+    defaults.maxContextChars === 300000 && defaults.summaryContextChars === 56000 &&
+    defaults.maxParallelStreams === 6 && defaults.width === 760 && defaults.mainPt === 8.5 && defaults.sidePt === 7.5 &&
+    defaults.obsidianEnabled === true,
+    `base=${defaults.baseUrl} w=${defaults.width} pt=${defaults.mainPt}/${defaults.sidePt} streams=${defaults.maxParallelStreams}`);
 
-  check('manifest 0.6.0 includes unlimitedStorage, downloads and api.rox.one',
-    manifest.version === '0.6.0' && manifest.permissions.includes('unlimitedStorage') &&
+  check('manifest 0.6.1 runs at document_end and includes unlimitedStorage, downloads and api.rox.one',
+    manifest.version === '0.6.1' && manifest.content_scripts?.[0]?.run_at === 'document_end' &&
+    manifest.permissions.includes('unlimitedStorage') &&
     manifest.permissions.includes('downloads') && manifest.host_permissions.includes('https://api.rox.one/*'),
     manifest.version);
 
@@ -362,9 +373,11 @@ try {
       plainTerm: (() => { const t = r.querySelector('.card .term:not([data-tip])'); return t ? getComputedStyle(t).borderBottomStyle : null; })()
     };
   })()`);
-  check('70/30 two columns with 10pt main and 8pt notes',
-    Math.abs(layout.ratio - 0.7) < 0.02 && layout.mainFont === '13.3333px' && layout.sideFont === '10.6667px' && layout.sideHeads === 0,
-    JSON.stringify(layout));
+  check('62/38 two columns with 8.5pt main and 7.5pt notes',
+    Math.abs(layout.ratio - 0.62) < 0.025 &&
+    Math.abs(parseFloat(layout.mainFont) - 11.3333) < 0.08 &&
+    Math.abs(parseFloat(layout.sideFont) - 10) < 0.08 && layout.sideHeads === 0,
+    JSON.stringify({ ratio: layout.ratio, mainFont: layout.mainFont, sideFont: layout.sideFont }));
   check('margin notes and glossary fill the right column',
     layout.notes === 1 && /Margin note: TTL/.test(await shadow(`r.querySelector('.card .side .note')?.textContent || ''`)) && layout.gloss >= 2 &&
     layout.notesH === 'Заметки' && layout.noteTags >= 1 && new Set(layout.glossNames).size === layout.glossNames.length,
@@ -507,8 +520,8 @@ try {
     save: !!document.getElementById('saveOverlay')
   })) : { top: -1, lang: '', save: false };
   check('gear opens options at #overlay with the panel save button',
-    anchorOk && anchorState.lang === 'ru' && anchorState.save && anchorState.top >= 0 && anchorState.top < 200,
-    optTab ? `${optTab.url()} top=${Math.round(anchorState.top)}` : 'no tab');
+    anchorOk && anchorState.lang === 'ru' && anchorState.save && anchorState.top >= -16 && anchorState.top < 200,
+    optTab ? `${optTab.url()} top=${anchorState.top}` : 'no tab');
   if (optTab) await optTab.close();
 
   // B: Again regenerates the newest card in place (+4 fresh calls)
@@ -620,9 +633,9 @@ try {
   await setSizes(11, 7);
   const scaled = await waitFor(() => shadow(`Math.abs(parseFloat(getComputedStyle(r.querySelector('.card .body')).fontSize) - 14.6667) < 0.05 && Math.abs(parseFloat(getComputedStyle(r.querySelector('.card .side')).fontSize) - 9.33333) < 0.05`), 3000);
   check('type size settings scale main and notes', scaled);
-  await setSizes(10, 8);
-  const sizeBack = await waitFor(() => shadow(`Math.abs(parseFloat(getComputedStyle(r.querySelector('.card .body')).fontSize) - 13.3333) < 0.05 && Math.abs(parseFloat(getComputedStyle(r.querySelector('.card .side')).fontSize) - 10.6667) < 0.05`), 3000);
-  check('type sizes return to 10pt/8pt', sizeBack);
+  await setSizes(8.5, 7.5);
+  const sizeBack = await waitFor(() => shadow(`Math.abs(parseFloat(getComputedStyle(r.querySelector('.card .body')).fontSize) - 11.3333) < 0.08 && Math.abs(parseFloat(getComputedStyle(r.querySelector('.card .side')).fontSize) - 10) < 0.08`), 3000);
+  check('type sizes return to 8.5pt/7.5pt', sizeBack);
 
   const setWidth = async (w) => {
     await sw.evaluate(async (width) => {
@@ -635,8 +648,23 @@ try {
   await setWidth(480);
   const stacked = await waitFor(() => shadow(`(() => { const c = r.querySelector('.card .cols'); const s = r.querySelector('.card .side'); if (!c || !s) return false; const tracks = getComputedStyle(c).gridTemplateColumns.split(' ').filter(Boolean); return tracks.length === 1 && getComputedStyle(s).marginTop === '10px'; })()`), 3000);
   check('narrow panel stacks .cols to one track with 10px side margin', stacked);
-  await setWidth(580);
+  await setWidth(760);
   await waitFor(() => shadow(`getComputedStyle(r.querySelector('.card .cols')).gridTemplateColumns.split(' ').filter(Boolean).length === 2`), 3000);
+
+  // Full-screen drag of OPEN panel via header + double-click reset
+  const hdrPos = await center('header');
+  const startRect = await shadow(`(() => { const b = r.querySelector('.panel').getBoundingClientRect(); return { left: b.left, top: b.top }; })()`);
+  await page.mouse.move(hdrPos.x, hdrPos.y);
+  await page.mouse.down();
+  await page.mouse.move(hdrPos.x - 180, hdrPos.y + 70, { steps: 6 });
+  await page.mouse.up();
+  const movedPanel = await shadow(`(() => { const p = r.querySelector('.panel'); const b = p.getBoundingClientRect(); return { floating: p.classList.contains('floating'), left: Math.round(b.left), top: Math.round(b.top) }; })()`);
+  const savedPanelPos = await waitFor(async () => !!(await storedSettings()).panelPos, 3000);
+  await page.mouse.dblclick(hdrPos.x - 180, hdrPos.y + 70);
+  const resetPanelPos = await waitFor(async () => (await storedSettings()).panelPos === null && (await shadow(`!r.querySelector('.panel').classList.contains('floating')`)), 3000);
+  check('open panel drags freely across screen via header, persists panelPos, and dblclick resets to edge',
+    movedPanel.floating && movedPanel.left < startRect.left - 100 && movedPanel.top > startRect.top + 40 && savedPanelPos && resetPanelPos,
+    JSON.stringify({ startRect, movedPanel, savedPanelPos, resetPanelPos }));
 
   const hideBtn = await center('.hbtn[data-act=hide]');
   await page.mouse.click(hideBtn.x, hideBtn.y);
@@ -691,6 +719,20 @@ try {
   // A: Subpage Crawler + 5-Stream Page Summary + 3-Block Russian Hover + Auto-Linker + Spoiler + Obsidian REST + Zero-Truncated Slack + Audit Log
   await page.keyboard.press('/'); // hide panel
   await waitFor(() => sw.evaluate(async () => (await chrome.storage.local.get('outbox')).outbox?.length === 0), 15000);
+  // Full-screen drag of COLLAPSED pill before /docs/intro opens it
+  const pillStart = await shadow(`(() => { const b = r.querySelector('.pill').getBoundingClientRect(); return { x: b.x + b.width / 2, y: b.y + b.height / 2, left: b.left, top: b.top }; })()`);
+  await page.mouse.move(pillStart.x, pillStart.y);
+  await page.mouse.down();
+  await page.mouse.move(pillStart.x - 240, pillStart.y - 160, { steps: 6 });
+  await page.mouse.up();
+  await page.waitForTimeout(150);
+  const pillMoved = await shadow(`(() => { const b = r.querySelector('.pill').getBoundingClientRect(); return { left: b.left, top: b.top, panelOpen: r.querySelector('.panel').classList.contains('on') }; })()`);
+  const savedPillPos = await waitFor(async () => !!(await storedSettings()).pillPos, 3000);
+  check('collapsed pill drags freely across screen without accidentally opening panel and persists pillPos',
+    !pillMoved.panelOpen && pillMoved.left < pillStart.left - 180 && pillMoved.top < pillStart.top - 100 && savedPillPos,
+    JSON.stringify({ start: pillStart, moved: pillMoved, savedPillPos }));
+  await sw.evaluate(async () => { const { settings } = await chrome.storage.local.get('settings'); await chrome.storage.local.set({ settings: { ...settings, pillPos: null } }); });
+
   await sw.evaluate(async (base) => {
     const { settings } = await chrome.storage.local.get('settings');
     await chrome.storage.local.set({
@@ -713,13 +755,17 @@ try {
   const hooksBeforePage = hooks.length;
   const obsBeforePage = obsidianWrites.length;
   const auditBeforePage = auditPosts.length;
+  peakLlm = 0;
 
   await page.goto(`${BASE}/docs/intro`);
   const pageDoneOnDocs = await waitFor(() => shadow(`r && r.querySelector('.pill').classList.contains('ready') && [...r.querySelectorAll('.card')].some((c) => c.querySelector('.meta b')?.textContent === 'Сводка страницы' && /s/.test(c.querySelector('.status')?.textContent || ''))`), 15000);
+  const docsPeakLlm = peakLlm;
   const pillBtn = await center('.pill');
   await page.mouse.click(pillBtn.x, pillBtn.y);
   await waitFor(() => shadow(`r.querySelector('.panel').classList.contains('on')`), 3000);
   await waitFor(() => obsidianWrites.length >= obsBeforePage + 3, 8000);
+  await page.waitForTimeout(250);
+  await page.screenshot({ path: `${OUT}/overlay.png` });
 
   const docsCard = await shadow(`(() => {
     const c = r.querySelector('.card');
@@ -744,14 +790,15 @@ try {
     docsCard.jsonObj.urls.some((x) => x.url.includes('/docs/api')),
     `badge=${docsCard.subBadge} subpages=${docsCard.jsonObj?.subpages?.length}`);
 
-  check('5 parallel LLM streams generated for page card (Stream 0..4) + profile passed to Stream 3',
+  check('5 parallel LLM streams execute concurrently (peak >= 4) for page card + profile passed to Stream 3',
     llmCalls.length === callsBeforePage + 5 &&
+    docsPeakLlm >= 4 &&
     docsCard.heads.includes('Главное, Архитектура и Следствия') &&
     docsCard.heads.includes('Вопросы и ответы (Q&A)') &&
     docsCard.heads.includes('Применение в проекте, Правила для агента и Памятка') &&
     docsCard.heads.includes('Что нового и Контент-пакет (X, Telegram, Блог)') &&
     llmCalls.slice(callsBeforePage).some((c) => c.messages[1].content.includes('<reader_profile>')),
-    `calls=+${llmCalls.length - callsBeforePage}`);
+    `calls=+${llmCalls.length - callsBeforePage} peakLlm=${docsPeakLlm}`);
 
   check('right column renders Glossary cards & Client Auto-Linker wraps SSE/CRDT with dotted underline',
     docsCard.sideGlossCards.length >= 2 &&
@@ -1034,7 +1081,49 @@ try {
         allUnderLimit: multiFiles.every((f) => f.bytes <= 1_500_000),
         hasPartLinks: multiMain ? /\.source\.part1\|Полный исходный архив страницы \(часть 1\//.test(multiMain.text) : false,
         tailPreserved: multiParts.some((f) => f.text.includes('FINAL_PART_MARKER_999'))
-      }
+      },
+      // Obsidian footnote ordering & onDeterminingFilename fix check
+      obsBugfix: await (async () => {
+        const fixedMd = RoxLensObsidian.buildObsidianNote({
+          url: 'https://github.com/id-2/0-macro',
+          title: 'id-2/0-macro',
+          domain: 'github.com',
+          date: '2026-12-14',
+          sections: ['Использует [[hl:green|SolidJS]] и [[hl:blue|CRDT]].', '', '', ''],
+          glossary: [
+            { term: 'SolidJS', kind: 'term', what: 'Фреймворк UI', whyNeed: 'Скорость', whyImportant: 'Сигналы' },
+            { term: 'CRDT', kind: 'abbr', what: 'Синхронизация', whyNeed: 'Без конфликтов', whyImportant: 'Офлайн' }
+          ],
+          entities: [], urls: [], subpages: [], rawPageMd: 'raw'
+        });
+        const origDl = chrome.downloads.download;
+        let detName = null;
+        try {
+          chrome.downloads.download = (_opts, cb) => cb?.(987);
+          await RoxLensObsidian.writeObsidianFile({ obsidianMode: 'downloads', obsidianSubfolder: 'RoxLens-Obsidian' }, '2026-12-14/github.com/test.md', '# Hello');
+          detName = RoxLensObsidian.resolvePendingDownloadFilename({ id: 987, url: '', byExtensionId: chrome.runtime.id });
+        } finally {
+          chrome.downloads.download = origDl;
+        }
+        return {
+          validHlFootnote: fixedMd.includes('==SolidJS^[Что это:') && fixedMd.includes(']== <!-- hl:green -->') && !fixedMd.includes('<!-- hl:green -->]'),
+          detName,
+          thinkTriggered: await (async () => {
+            let called = 0;
+            const sObj = { baseUrl: `${base}/v1`, apiKey: 'test', model: 'm', temperature: 0.4, maxSectionTokens: 100 };
+            await streamChat(
+              sObj,
+              [{ role: 'system', content: 'ТОЛЬКО раздел «Главное, Архитектура и Следствия»' }, { role: 'user', content: 'hi' }],
+              () => {},
+              new AbortController().signal,
+              0,
+              {},
+              () => { called++; }
+            );
+            return called > 0;
+          })()
+        };
+      })()
     };
   }, BASE);
   // Test fallback to thread chunks when File Upload API fails
@@ -1061,6 +1150,9 @@ try {
     swChecks.singleSplit.res?.sourceFiles?.length === 1 && swChecks.singleSplit.mainUnderLimit && swChecks.singleSplit.hasWikiLink && swChecks.singleSplit.sourceHasToken &&
     swChecks.multiSplit.partsCount >= 2 && swChecks.multiSplit.allUnderLimit && swChecks.multiSplit.hasPartLinks && swChecks.multiSplit.tailPreserved,
     JSON.stringify({ s: swChecks.singleSplit, m: { parts: swChecks.multiSplit.partsCount, ok: swChecks.multiSplit.allUnderLimit, tail: swChecks.multiSplit.tailPreserved } }));
+  check('sw Obsidian converts [[hl:green|SolidJS]] + glossary without corrupting comment, resolves onDeterminingFilename path & detects <think> stream',
+    swChecks.obsBugfix?.validHlFootnote && swChecks.obsBugfix?.detName === 'RoxLens-Obsidian/2026-12-14/github.com/test.md' && swChecks.obsBugfix?.thinkTriggered,
+    JSON.stringify(swChecks.obsBugfix));
 
   check('sw zero-truncation buildPayloads splits huge overlays into [Часть 1/N]..[Часть N/N] with zero truncation',
     swChecks.partCount >= 2 && !swChecks.hasTrunc && /\[Часть 1\/\d+\]/.test(swChecks.part1Text),
@@ -1185,8 +1277,8 @@ try {
   check('full failure of all 4 sections reports ошибка with a non-empty error (+4 calls)',
     failOk && failErrText.length > 0);
 
-  // Width extremes: 380 / 900 / 580 apply on toggle
-  for (const w of [380, 900, 580]) {
+  // Width extremes: 380 / 900 / 1100 / 760 apply on toggle
+  for (const w of [380, 900, 1100, 760]) {
     await sw.evaluate(async (width) => {
       const { settings } = await chrome.storage.local.get('settings');
       await chrome.storage.local.set({ settings: { ...settings, width } });

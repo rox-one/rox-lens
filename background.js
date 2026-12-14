@@ -32,12 +32,23 @@ async function getDefaults() {
 async function getSettings() {
   const { settings } = await chrome.storage.local.get('settings');
   const stored = { ...(settings || {}) };
+  let migrated = false;
+  if (settings && !(Number(stored.uiLayoutVersion) >= 2)) {
+    if (stored.width === 580) { stored.width = DEFAULTS.width; migrated = true; }
+    if (stored.mainPt === 10) { stored.mainPt = DEFAULTS.mainPt; migrated = true; }
+    if (stored.sidePt === 8) { stored.sidePt = DEFAULTS.sidePt; migrated = true; }
+    if (stored.maxParallelStreams === 5) { stored.maxParallelStreams = DEFAULTS.maxParallelStreams; migrated = true; }
+    stored.uiLayoutVersion = 2;
+  }
   const local = await getLocalDefaults();
   if (!stored.apiKey) delete stored.apiKey;
   const merged = { ...DEFAULTS, ...local, ...stored };
   if (!stored.apiKey) {
     const src = local.apiKey ? local : DEFAULTS;
     if (src.apiKey && merged.baseUrl !== src.baseUrl) merged.apiKey = '';
+  }
+  if (migrated) {
+    chrome.storage.local.set({ settings: { ...settings, ...stored } }).catch(() => {});
   }
   return merged;
 }
@@ -72,6 +83,7 @@ function buildMessages(s, req, sectionIndex) {
     : '';
 
   const max = Math.max(4000, Number(s.maxContextChars) || DEFAULTS.maxContextChars);
+  const sumMax = Math.min(max, Math.max(8000, Number(s.summaryContextChars) || DEFAULTS.summaryContextChars));
   const parts = [`Страница: ${req.page?.title || ''}`, `URL: ${req.page?.url || ''}`];
 
   if (req.mode === 'adopt' || req.mode === 'page') {
@@ -101,12 +113,12 @@ function buildMessages(s, req, sectionIndex) {
       mainPage: { title: req.page?.title || '', url: req.page?.url || '', markdown: String(req.selection || '') },
       subpages: []
     };
-    const pageBundleText = S.buildPageContext(bundle, max);
+    const pageBundleText = S.buildPageContext(bundle, sumMax);
     parts.push(`<page_bundle>\n${pageBundleText}\n</page_bundle>`);
   } else if (req.mode === 'daily') {
     parts.push(`<daily_index>\n${String(req.selection || '').slice(0, max)}\n</daily_index>`);
   } else if (req.mode === 'overview' && !req.context && req.bundle?.subpages?.length) {
-    parts.push(`<page_bundle>\n${S.buildPageContext(req.bundle, max)}\n</page_bundle>`);
+    parts.push(`<page_bundle>\n${S.buildPageContext(req.bundle, sumMax)}\n</page_bundle>`);
   } else {
     if (req.context && req.context !== req.selection) {
       parts.push(`<surrounding_text>\n${String(req.context).slice(0, Math.min(16000, max))}\n</surrounding_text>`);
@@ -152,7 +164,7 @@ function isLocalBaseUrl(rawUrl) {
   }
 }
 
-async function streamChat(s, messages, onDelta, signal, attempt = 0, meta = {}) {
+async function streamChat(s, messages, onDelta, signal, attempt = 0, meta = {}, onThink = null) {
   if (!s.apiKey && !isLocalBaseUrl(s.baseUrl)) {
     throw new Error('No API key. Open Rox Lens options (press , in the overlay).');
   }
@@ -171,7 +183,7 @@ async function streamChat(s, messages, onDelta, signal, attempt = 0, meta = {}) 
   if (res.status === 429 && attempt < 2) {
     const wait = Math.min(10, Number(res.headers.get('Retry-After')) || 2);
     await sleep(wait * 1000, signal);
-    return streamChat(s, messages, onDelta, signal, attempt + 1, meta);
+    return streamChat(s, messages, onDelta, signal, attempt + 1, meta, onThink);
   }
   if (!res.ok) {
     const body = (await res.text()).slice(0, 300);
@@ -181,6 +193,7 @@ async function streamChat(s, messages, onDelta, signal, attempt = 0, meta = {}) 
   const dec = new TextDecoder();
   let buf = '';
   let raw = '';
+  let rawThinkLen = 0;
   meta.complete = false;
   const handle = (line) => {
     line = line.trim();
@@ -191,7 +204,17 @@ async function streamChat(s, messages, onDelta, signal, attempt = 0, meta = {}) 
     try { j = JSON.parse(data); } catch { return; }
     if (j.error) throw new Error(`LLM: ${j.error.message || JSON.stringify(j.error).slice(0, 200)}`);
     const c = j.choices?.[0];
-    if (c?.delta?.content) { raw += c.delta.content; onDelta(stripThink(raw)); }
+    if (c?.delta?.reasoning_content) {
+      rawThinkLen += c.delta.reasoning_content.length;
+      onThink?.(rawThinkLen);
+    }
+    if (c?.delta?.content) {
+      raw += c.delta.content;
+      if (/<think>/.test(raw) && !/<\/think>/.test(raw)) {
+        onThink?.(raw.length);
+      }
+      onDelta(stripThink(raw));
+    }
     if (c?.finish_reason) meta.complete = c.finish_reason === 'stop';
   };
   for (;;) {
@@ -241,7 +264,7 @@ function startJob(s, req, key) {
   const titles = MODES[req.mode].sections.map(([t]) => t);
   const allIndices = titles.map((_, i) => i);
   const subset = Array.isArray(req.subset) ? req.subset.filter((i) => Number.isInteger(i) && i >= 0 && i < titles.length) : allIndices;
-  const maxConc = Math.max(1, Math.min(8, Number(s.maxParallelStreams) || 5));
+  const maxConc = Math.max(1, Math.min(8, Number(s.maxParallelStreams) || DEFAULTS.maxParallelStreams || 6));
 
   const job = {
     titles,
@@ -262,6 +285,7 @@ function startJob(s, req, key) {
   const metas = titles.map(() => ({}));
   const emit = (m) => { for (const l of job.listeners) l(m); };
   const last = titles.map(() => 0);
+  const lastThink = titles.map(() => 0);
   let resolveDone = null;
   let doneFired = false;
   job.promise = new Promise((resolve) => { resolveDone = resolve; });
@@ -291,7 +315,10 @@ function startJob(s, req, key) {
         job.partial[i] = partial;
         const now = Date.now();
         if (now - last[i] > 45) { last[i] = now; emit({ type: 'delta', section: i, text: partial }); }
-      }, job.ctrl.signal, 0, metas[i])
+      }, job.ctrl.signal, 0, metas[i], (chars) => {
+        const now = Date.now();
+        if (now - lastThink[i] > 220) { lastThink[i] = now; emit({ type: 'thinking', section: i, chars }); }
+      })
         .then((raw) => {
           const text = cleanSection(raw, titles[i]);
           job.partial[i] = text;
@@ -311,18 +338,19 @@ function startJob(s, req, key) {
     }
   };
 
-  const startIndex = (i) => {
+  const startIndex = (i, deferPump = false) => {
     if (job.started[i] && !(job.settled[i] && job.errors[i])) return;
     if (job.settled[i] && job.errors[i]) { job.settled[i] = false; job.errors[i] = ''; metas[i] = {}; }
     job.started[i] = true;
     pendingQueue.push(i);
-    pump();
+    if (!deferPump) pump();
   };
 
   job.ensure = (indices) => {
     for (const i of indices) {
-      if (Number.isInteger(i) && i >= 0 && i < titles.length) startIndex(i);
+      if (Number.isInteger(i) && i >= 0 && i < titles.length) startIndex(i, true);
     }
+    pump();
   };
 
   job.ensure(subset.length ? subset : allIndices);
@@ -999,9 +1027,11 @@ chrome.runtime.onMessage.addListener((msg, sender, reply) => {
         const { overlayOpen = false } = await chrome.storage.local.get('overlayOpen');
         return reply({
           opacity: s.opacity, width: s.width, mainPt: s.mainPt, sidePt: s.sidePt, theme: s.theme, dock: s.dock,
+          panelPos: s.panelPos || null, pillPos: s.pillPos || null,
           overlayOpen, autoSummary: s.autoSummary, slackMode: s.slackMode, sendHighlights: s.sendHighlights,
           sendSnippets: s.sendSnippets, sendAutoSummaries: s.sendAutoSummaries, keysRequirePanel: s.keysRequirePanel,
-          maxContextChars: s.maxContextChars, autoCrawlSubpages: s.autoCrawlSubpages, maxSubpages: s.maxSubpages,
+          maxContextChars: s.maxContextChars, summaryContextChars: s.summaryContextChars,
+          autoCrawlSubpages: s.autoCrawlSubpages, maxSubpages: s.maxSubpages,
           maxParallelStreams: s.maxParallelStreams, obsidianEnabled: s.obsidianEnabled, obsidianMode: s.obsidianMode
         });
       }
@@ -1013,6 +1043,11 @@ chrome.runtime.onMessage.addListener((msg, sender, reply) => {
         const w = Number(msg.width);
         if (msg.width != null && Number.isFinite(w)) patch.width = Math.round(Math.min(WIDTH_MAX, Math.max(WIDTH_MIN, w)));
         if (msg.dock === 'left' || msg.dock === 'right') patch.dock = msg.dock;
+        const normPos = (p) => (p && Number.isFinite(Number(p.x)) && Number.isFinite(Number(p.y))
+          ? { x: Math.round(Number(p.x)), y: Math.round(Number(p.y)) }
+          : null);
+        if ('panelPos' in msg) patch.panelPos = normPos(msg.panelPos);
+        if ('pillPos' in msg) patch.pillPos = normPos(msg.pillPos);
         if (!Object.keys(patch).length) return reply({ ok: false, error: 'invalid' });
         await withLock(async () => {
           const { settings } = await chrome.storage.local.get('settings');
