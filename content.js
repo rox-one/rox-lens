@@ -56,7 +56,7 @@
   const setHTML = (el, html) => { el.innerHTML = ttPolicy ? ttPolicy.createHTML(html) : html; };
 
   // ============ MARKDOWN ============
-  const esc = (s) => String(s || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+  const esc = (s) => String(s || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
 
   function inline(s, glossary) {
     s = esc(s);
@@ -161,6 +161,7 @@
       }
       const h = raw.match(/^(#{1,6})\s+(.*)$/);
       if (h) { flushPara(); closeLists(); const lvl = h[1].length >= 4 ? 'h5' : 'h4'; html += `<${lvl}>${inline(h[2], glossary)}</${lvl}>`; continue; }
+      if (/^\s*(?:-{3,}|\*{3,}|_{3,})\s*$/.test(raw)) { flushPara(); closeLists(); html += '<hr>'; continue; }
       const q = raw.match(/^>\s?(.*)$/);
       if (q) { flushPara(); closeLists(); html += `<blockquote>${inline(q[1], glossary)}</blockquote>`; continue; }
       if (!raw.trim()) { flushPara(); continue; }
@@ -503,6 +504,7 @@
   .rx-task{display:inline-flex;align-items:flex-start;gap:6px}
   .rx-task input{margin:3px 0 0;accent-color:var(--strong)}
   .body blockquote{margin:6px 0;padding-left:8px;border-left:2px solid rgba(var(--ink),.3);color:var(--muted)}
+  .body hr{border:0;border-top:1px solid rgba(var(--ink),.14);margin:10px 0}
   .body a{color:var(--link);text-decoration:underline;text-decoration-color:rgba(var(--ink),.4);text-underline-offset:2px}
   .body strong{color:var(--strong);font-weight:600}
   .body h4{margin:10px 0 3px;text-transform:uppercase;letter-spacing:.05em;font-size:var(--main-pt);font-weight:600;color:var(--strong)}
@@ -1079,7 +1081,7 @@
       if (ui.panelHeight && (resizeMode === 'h' || resizeMode === 'wh')) patch.panelHeight = ui.panelHeight;
       persistUi(patch);
     };
-    const startResize = (mode, gripEl, cursor) => (e) => {
+    const startResize = (mode, gripEl, cursorFn) => (e) => {
       if (e.button !== 0) return;
       e.preventDefault();
       resizeMode = mode;
@@ -1088,14 +1090,14 @@
       startRight = panel.getBoundingClientRect().right;
       wrap.classList.add('resizing');
       shield.classList.add('on');
-      shield.style.cursor = cursor;
+      shield.style.cursor = typeof cursorFn === 'function' ? cursorFn() : cursorFn;
       gripEl.classList.add('drag');
       window.addEventListener('mousemove', move, true);
       window.addEventListener('mouseup', up, true);
     };
     grip.addEventListener('mousedown', startResize('w', grip, 'ew-resize'));
     gripB?.addEventListener('mousedown', startResize('h', gripB, 'ns-resize'));
-    gripSE?.addEventListener('mousedown', startResize('wh', gripSE, ui.dock === 'left' ? 'nwse-resize' : 'nesw-resize'));
+    gripSE?.addEventListener('mousedown', startResize('wh', gripSE, () => (ui.dock === 'left' ? 'nwse-resize' : 'nesw-resize')));
 
     let saveTimer = 0;
     grip.addEventListener('keydown', (e) => {
@@ -2463,6 +2465,8 @@
     snipHL?.clear();
     empty.style.display = '';
     activeCard = null;
+    streamProgressText = '';
+    updatePill();
     setPinnedCard(null);
     refreshAskHint();
   }
@@ -2490,7 +2494,11 @@
     const stop = () => { e.preventDefault(); e.stopImmediatePropagation(); };
     if (e.key === '/' || (e.code === 'Slash' && !e.shiftKey && !/^[a-z]$/i.test(e.key))) { stop(); return show(!visible); }
     if (e.shiftKey) return;
-    if (e.key === 'Escape' && visible) { stop(); return show(false); }
+    if (e.key === 'Escape' && visible) {
+      stop();
+      if (legendPop?.classList.contains('on')) { toggleLegend(false); return; }
+      return show(false);
+    }
 
     const k = keyId(e);
     const hasSel = !!(overlaySelection() || pageSelection());
@@ -2513,6 +2521,23 @@
     if (location.href === lastUrl) return;
     lastUrl = location.href;
     if (crawlController) crawlController.abort();
+    for (const c of cards) {
+      if (c.req?.auto && !c.done && c.port) {
+        c.port.disconnect();
+        c.port = null;
+        c.done = true;
+        c.el.classList.add('is-done');
+        c.body.classList.remove('cursor');
+        c.el.querySelector('.bar')?.remove();
+        c.status.textContent = c.text ? 'остановлено' : 'отменено';
+      }
+    }
+    const hostSpan = panel?.querySelector('header .host');
+    if (hostSpan) {
+      hostSpan.textContent = location.hostname;
+      hostSpan.title = location.hostname;
+    }
+    updateDomainBadge();
     bundleCrawlPromise = null;
     bundleCrawlUrl = '';
     bundleCrawledUrl = '';
