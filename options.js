@@ -5,8 +5,9 @@ const DEFAULTS = (globalThis.RoxLensShared && globalThis.RoxLensShared.DEFAULTS)
   model: 'rox/rox-r1-max',
   temperature: 0.4,
   maxContextChars: 300000,
+  summaryContextChars: 56000,
   maxSectionTokens: 2560,
-  maxParallelStreams: 5,
+  maxParallelStreams: 6,
   autoCrawlSubpages: true,
   maxSubpages: 20,
   language: 'Russian',
@@ -25,11 +26,14 @@ const DEFAULTS = (globalThis.RoxLensShared && globalThis.RoxLensShared.DEFAULTS)
   auditWebhookUrl: '',
   prefetch: true,
   opacity: 0.8,
-  width: 580,
-  mainPt: 10,
-  sidePt: 8,
+  width: 760,
+  mainPt: 8.5,
+  sidePt: 7.5,
   theme: 'auto',
   dock: 'right',
+  panelPos: null,
+  pillPos: null,
+  uiLayoutVersion: 2,
   keysRequirePanel: false,
   obsidianEnabled: true,
   obsidianMode: 'downloads',
@@ -42,6 +46,7 @@ const DEFAULTS = (globalThis.RoxLensShared && globalThis.RoxLensShared.DEFAULTS)
 const $ = (id) => document.getElementById(id);
 const FIELDS = Object.keys(DEFAULTS);
 let effectiveDefaults = { ...DEFAULTS };
+let persistedUiState = { panelPos: null, pillPos: null };
 let hookTouched = false;
 
 function setOut(el, ok, text) {
@@ -79,6 +84,10 @@ async function load() {
   const r = await chrome.runtime.sendMessage({ type: 'getSettings' });
   effectiveDefaults = { ...DEFAULTS, ...(r.defaults || {}) };
   const s = { ...DEFAULTS, ...(r.settings || {}) };
+  persistedUiState = {
+    panelPos: r.settings?.panelPos || null,
+    pillPos: r.settings?.pillPos || null
+  };
   for (const k of FIELDS) {
     const el = $(k);
     if (!el) continue;
@@ -99,10 +108,11 @@ function read() {
     s[k] = el.type === 'checkbox' ? el.checked : el.type === 'number' ? Number(el.value) : el.value.trim();
   }
   s.opacity = Math.min(1, Math.max(0.6, s.opacity || DEFAULTS.opacity));
-  s.width = Math.min(900, Math.max(380, s.width || DEFAULTS.width));
-  s.mainPt = Math.min(16, Math.max(8, Number(s.mainPt) || DEFAULTS.mainPt));
-  s.sidePt = Math.min(12, Math.max(7, Number(s.sidePt) || DEFAULTS.sidePt));
+  s.width = Math.min(1280, Math.max(380, s.width || DEFAULTS.width));
+  s.mainPt = Math.min(16, Math.max(7, Number(s.mainPt) || DEFAULTS.mainPt));
+  s.sidePt = Math.min(12, Math.max(6.5, Number(s.sidePt) || DEFAULTS.sidePt));
   s.maxContextChars = Math.min(500000, Math.max(4000, Number(s.maxContextChars) || DEFAULTS.maxContextChars));
+  s.summaryContextChars = Math.min(400000, Math.max(8000, Number(s.summaryContextChars) || DEFAULTS.summaryContextChars));
   s.maxSubpages = Math.min(60, Math.max(0, Number(s.maxSubpages ?? DEFAULTS.maxSubpages)));
   s.maxParallelStreams = Math.min(8, Math.max(1, Number(s.maxParallelStreams) || DEFAULTS.maxParallelStreams));
   if (!['auto', 'dark', 'light'].includes(s.theme)) s.theme = DEFAULTS.theme;
@@ -118,6 +128,9 @@ async function save(outEl = $('saveOut')) {
     return setOut(outEl, false, 'Webhook URL должен начинаться с https:// (http — только для localhost)');
   }
   const changed = Object.fromEntries(Object.entries(s).filter(([k, v]) => v !== effectiveDefaults[k]));
+  changed.uiLayoutVersion = 2;
+  if (persistedUiState.panelPos) changed.panelPos = persistedUiState.panelPos;
+  if (persistedUiState.pillPos) changed.pillPos = persistedUiState.pillPos;
   await chrome.storage.local.set({ settings: changed });
   try { await chrome.runtime.sendMessage({ type: 'settingsSaved' }); } catch (e) {}
   setOut(outEl, true, 'Сохранено');
@@ -160,6 +173,11 @@ $('copySymlink')?.addEventListener('click', () => {
 $('slackWebhook').addEventListener('input', () => { hookTouched = true; });
 $('save').addEventListener('click', () => save());
 $('saveOverlay').addEventListener('click', () => save($('saveOverlayOut')));
+$('resetPos')?.addEventListener('click', async () => {
+  persistedUiState = { panelPos: null, pillPos: null };
+  await chrome.runtime.sendMessage({ type: 'setUi', panelPos: null, pillPos: null });
+  setOut($('saveOverlayOut'), true, 'Позиция сброшена');
+});
 
 $('testLLM').addEventListener('click', async () => {
   await save();

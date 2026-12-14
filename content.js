@@ -247,7 +247,8 @@
 
         const subpages = await EXT.crawlSubpages(document, targetUrl, {
           maxSubpages: ui.maxSubpages || 20,
-          concurrency: 3,
+          concurrency: 6,
+          perPageTimeoutMs: 1800,
           signal: sig,
           getCached: async (urls) => {
             try {
@@ -315,10 +316,10 @@
   let activeCard = null;
 
   const ui = {
-    opacity: 0.8, width: 580, theme: 'auto', dock: 'right', slackMode: 'off',
-    sendHighlights: true, sendSnippets: true, sendAutoSummaries: true, mainPt: 10, sidePt: 8,
-    keysRequirePanel: false, maxContextChars: 300000, autoCrawlSubpages: true, maxSubpages: 20,
-    maxParallelStreams: 5, obsidianEnabled: true, obsidianMode: 'downloads'
+    opacity: 0.8, width: 760, theme: 'auto', dock: 'right', panelPos: null, pillPos: null, slackMode: 'off',
+    sendHighlights: true, sendSnippets: true, sendAutoSummaries: true, mainPt: 8.5, sidePt: 7.5,
+    keysRequirePanel: false, maxContextChars: 300000, summaryContextChars: 56000, autoCrawlSubpages: true, maxSubpages: 20,
+    maxParallelStreams: 6, obsidianEnabled: true, obsidianMode: 'downloads'
   };
 
   const DARK = `--glass:18,18,20;--ink:255,255,255;--fg:#f1f1f3;--muted:#b4b5bc;--strong:#fff;--acc:#fff;--acc-fg:#fff;
@@ -338,14 +339,15 @@
   .lens.t-light{${LIGHT}}
   @media (prefers-color-scheme:light){.lens.t-auto{${LIGHT}}}
   :focus-visible{outline:2px solid var(--focus);outline-offset:2px}
-  .panel{--main-pt:10pt;--side-pt:8pt;position:fixed;top:12px;right:12px;bottom:12px;width:var(--w,580px);max-width:calc(100vw - 24px);box-sizing:border-box;
+  .panel{--main-pt:8.5pt;--side-pt:7.5pt;position:fixed;top:12px;right:12px;bottom:12px;width:var(--w,760px);max-width:calc(100vw - 16px);box-sizing:border-box;
     background:rgba(var(--glass),var(--a,.8));backdrop-filter:blur(16px) saturate(150%);-webkit-backdrop-filter:blur(16px) saturate(150%);
     color:var(--fg);border:1px solid rgba(var(--ink),.12);border-radius:16px;box-shadow:0 12px 40px var(--shadow);
-    font:300 14px/1.6 ${SANS};-webkit-font-smoothing:antialiased;display:flex;flex-direction:column;
+    font:300 12.5px/1.48 ${SANS};-webkit-font-smoothing:antialiased;display:flex;flex-direction:column;
     z-index:2147483647;opacity:0;visibility:hidden;transform:translateX(16px);pointer-events:none;transition:opacity .16s ease,transform .16s ease}
   .left .panel{right:auto;left:12px;transform:translateX(-16px)}
+  .panel.floating{right:auto;bottom:auto;transform:none;height:calc(100vh - 24px);max-height:calc(100vh - 16px)}
   .panel.on,.panel.is-open{opacity:1;visibility:visible;transform:none;pointer-events:auto}
-  .resizing .panel{transition:none;user-select:none}
+  .resizing .panel,.dragging-panel .panel{transition:none;user-select:none}
   .grip{position:absolute;top:16px;bottom:16px;left:-5px;width:10px;border-radius:3px;cursor:ew-resize;z-index:5;transition:background .12s ease}
   .left .grip{left:auto;right:-5px}
   .grip:hover,.grip:focus-visible,.grip.drag{background:rgba(var(--ink),.4)}
@@ -353,7 +355,9 @@
   .grip:hover::after,.grip:focus-visible::after,.grip.drag::after{background:rgba(var(--ink),.55)}
   .shield{position:fixed;inset:0;z-index:2147483647;cursor:ew-resize;display:none;pointer-events:none}
   .shield.on{display:block;pointer-events:auto}
-  header{position:relative;z-index:35;display:flex;align-items:center;gap:6px;min-height:48px;box-sizing:border-box;padding:8px 8px 8px 14px;border-bottom:1px solid rgba(var(--ink),.08)}
+  header{position:relative;z-index:35;display:flex;align-items:center;gap:6px;min-height:42px;box-sizing:border-box;padding:6px 8px 6px 12px;border-bottom:1px solid rgba(var(--ink),.08);cursor:grab;user-select:none}
+  .dragging-panel header{cursor:grabbing}
+  header button{cursor:pointer}
   header .logo{width:20px;height:20px;border-radius:5px;flex:none;display:block;box-shadow:0 0 0 1px rgba(var(--ink),.12)}
   header .brand{font-weight:500;color:var(--strong);white-space:nowrap}
   header .host{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--muted);font-size:12px}
@@ -400,7 +404,7 @@
   .ask input:focus-visible{outline:2px solid var(--focus);outline-offset:2px}
   footer{padding:8px 12px;border-top:1px solid rgba(var(--ink),.08);color:var(--muted);font-size:12px;display:flex;flex-wrap:wrap;gap:4px 12px}
   kbd{font:12px ${MONO};background:rgba(var(--ink),.1);border:1px solid rgba(var(--ink),.16);border-radius:4px;padding:0 4px;color:var(--strong)}
-  .card{position:relative;background:rgba(var(--ink),.05);border:1px solid rgba(var(--ink),.08);border-radius:12px;padding:12px 16px;margin:8px 0;animation:in .18s ease}
+  .card{position:relative;background:rgba(var(--ink),.05);border:1px solid rgba(var(--ink),.08);border-radius:12px;padding:10px 14px;margin:6px 0;animation:in .18s ease}
   @keyframes in{from{opacity:0;transform:translateY(-4px)}to{opacity:1;transform:none}}
   .rx-card-header{position:relative;z-index:30;pointer-events:auto}
   .meta{display:flex;justify-content:space-between;align-items:center;gap:8px;min-height:24px;margin-bottom:2px;font-size:12px;color:var(--muted);text-transform:uppercase;letter-spacing:.04em}
@@ -427,17 +431,17 @@
   .src[role=button]:hover{background:var(--mark-bg)}
   .src.q{border-left-color:rgba(var(--ink),.3);background:rgba(var(--ink),.05);color:var(--fg)}
   .rx-card-body{margin-top:6px}
-  .body{font:300 var(--main-pt)/1.55 ${SANS}}
-  .body p{margin:6px 0}.body ul,.body ol{margin:4px 0;padding-left:20px}.body li{margin:5px 0}
-  .body code{font:12.5px ${MONO};background:rgba(var(--ink),.08);padding:0 4px;border-radius:4px}
-  .body pre{background:rgba(var(--ink),.06);padding:8px;border-radius:8px;overflow:auto;position:relative}
-  .body blockquote{margin:8px 0;padding-left:8px;border-left:2px solid rgba(var(--ink),.3);color:var(--muted)}
+  .body{font:300 var(--main-pt)/1.46 ${SANS}}
+  .body p{margin:4px 0}.body ul,.body ol{margin:3px 0;padding-left:18px}.body li{margin:3px 0}
+  .body code{font:11px ${MONO};background:rgba(var(--ink),.08);padding:0 4px;border-radius:4px}
+  .body pre{background:rgba(var(--ink),.06);padding:7px 9px;border-radius:8px;overflow:auto;position:relative;font-size:11px}
+  .body blockquote{margin:6px 0;padding-left:8px;border-left:2px solid rgba(var(--ink),.3);color:var(--muted)}
   .body a{color:var(--link);text-decoration:underline;text-decoration-color:rgba(var(--ink),.4);text-underline-offset:2px}
   .body strong{color:var(--strong);font-weight:600}
-  .body h4{margin:14px 0 4px;text-transform:uppercase;letter-spacing:.05em;font-size:var(--main-pt);font-weight:600;color:var(--strong)}
-  .body h5{margin:10px 0 3px;font-size:calc(var(--main-pt) * 0.95);font-weight:600;color:var(--strong)}
+  .body h4{margin:10px 0 3px;text-transform:uppercase;letter-spacing:.05em;font-size:var(--main-pt);font-weight:600;color:var(--strong)}
+  .body h5{margin:8px 0 2px;font-size:calc(var(--main-pt) * 0.95);font-weight:600;color:var(--strong)}
   .body h4:first-child{margin-top:2px}
-  .rx-sec{margin-bottom:14px}
+  .rx-sec{margin-bottom:10px}
   .rx-sec-head{display:flex;align-items:center;gap:6px;margin:14px 0 4px}
   .rx-sec:first-child .rx-sec-head{margin-top:2px}
   .rx-sec-head h4{margin:0!important}
@@ -464,7 +468,8 @@
   .pill{appearance:none;position:fixed;right:16px;bottom:16px;z-index:2147483646;display:flex;align-items:center;gap:8px;
     background:rgba(var(--glass),.8);backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px);color:var(--fg);
     border:1px solid rgba(var(--ink),.14);border-radius:999px;padding:4px 12px 4px 4px;font:500 12px/20px ${SANS};
-    cursor:pointer;pointer-events:auto;transition:background .15s ease,transform .15s ease;user-select:none}
+    cursor:grab;pointer-events:auto;transition:background .15s ease,transform .15s ease;user-select:none}
+  .pill.dragging{cursor:grabbing;transition:none}
   .left .pill{right:auto;left:16px}
   .pill:not(.sel):not(:hover){background:rgba(var(--glass),.6);color:var(--muted)}
   .pill.sel{transform:translateY(-2px);box-shadow:0 6px 20px var(--shadow)}
@@ -483,12 +488,12 @@
   .left .toast{right:auto;left:24px}
   .toast.on{opacity:1}
   .toast.above{bottom:132px}
-  .cols{display:grid;grid-template-columns:70% 30%;align-items:start}
+  .cols{display:grid;grid-template-columns:62% 38%;align-items:start}
   .cols.solo{grid-template-columns:1fr}
   .cols>.col{min-width:0;box-sizing:border-box;overflow-wrap:anywhere}
-  .cols>.main{padding-right:12px;max-width:68ch}
+  .cols>.main{padding-right:12px;max-width:none}
   .cols.solo>.main{padding-right:0}
-  .cols>.main>h4:first-child{font-size:calc(var(--main-pt) + 2pt);text-transform:none;letter-spacing:0;font-weight:600;margin:2px 0 6px}
+  .cols>.main>h4:first-child{font-size:calc(var(--main-pt) + 1.5pt);text-transform:none;letter-spacing:0;font-weight:600;margin:2px 0 6px}
   @container lenspanel (max-width:480px){.cols{grid-template-columns:1fr}.cols>.main{padding-right:0;max-width:65ch}.cols>.side{margin-top:10px}}
   .cols>.side{background:rgba(var(--ink),.045);border:1px solid rgba(var(--ink),.09);border-radius:10px;padding:8px 10px;
     font-size:var(--side-pt);font-weight:400;line-height:1.55;color:var(--fg);hyphens:auto;text-wrap:pretty}
@@ -650,9 +655,7 @@
     shield.className = 'shield';
     pill = document.createElement('button');
     pill.className = 'pill';
-    pill.title = 'Rox Lens: нажмите /, чтобы открыть';
-    pill.addEventListener('mousedown', (e) => e.preventDefault());
-    pill.addEventListener('click', () => show(!visible));
+    pill.title = 'Rox Lens: нажмите / или потяните в любое место экрана';
 
     chip = document.createElement('div');
     chip.className = 'chip';
@@ -672,6 +675,8 @@
     tipEl.setAttribute('role', 'tooltip');
 
     wireResize();
+    wirePanelDrag(headerEl);
+    wirePillDrag();
     wireAsk();
     wireTips();
     wrap.append(panel, pill, chip, shield, tipEl);
@@ -808,50 +813,113 @@
     } catch { return null; }
   }
 
+  function applyPanelPos() {
+    if (!panel) return;
+    const p = ui.panelPos;
+    if (p && Number.isFinite(Number(p.x)) && Number.isFinite(Number(p.y))) {
+      const w = Math.min(ui.width || 760, Math.max(300, innerWidth - 16));
+      const x = Math.round(Math.min(Math.max(8, Number(p.x)), Math.max(8, innerWidth - w - 8)));
+      const y = Math.round(Math.min(Math.max(8, Number(p.y)), Math.max(8, innerHeight - 120)));
+      panel.classList.add('floating');
+      panel.style.left = `${x}px`;
+      panel.style.top = `${y}px`;
+      panel.style.right = 'auto';
+      panel.style.bottom = 'auto';
+    } else {
+      panel.classList.remove('floating');
+      panel.style.left = '';
+      panel.style.top = '';
+      panel.style.right = '';
+      panel.style.bottom = '';
+    }
+  }
+
+  function applyPillPos() {
+    if (!pill) return;
+    const p = ui.pillPos;
+    if (p && Number.isFinite(Number(p.x)) && Number.isFinite(Number(p.y))) {
+      const pw = pill.offsetWidth || 150;
+      const ph = pill.offsetHeight || 28;
+      const x = Math.round(Math.min(Math.max(8, Number(p.x)), Math.max(8, innerWidth - pw - 8)));
+      const y = Math.round(Math.min(Math.max(8, Number(p.y)), Math.max(8, innerHeight - ph - 8)));
+      pill.style.left = `${x}px`;
+      pill.style.top = `${y}px`;
+      pill.style.right = 'auto';
+      pill.style.bottom = 'auto';
+    } else {
+      pill.style.left = '';
+      pill.style.top = '';
+      pill.style.right = '';
+      pill.style.bottom = '';
+    }
+  }
+
   function paintUi() {
     if (!panel) return;
     panel.style.setProperty('--a', Math.max(0.6, ui.opacity ?? 0.8));
-    panel.style.setProperty('--main-pt', `${Math.min(16, Math.max(8, Number(ui.mainPt) || 10))}pt`);
-    panel.style.setProperty('--side-pt', `${Math.min(12, Math.max(7, Number(ui.sidePt) || 8))}pt`);
-    if (!dragging) setWidth(ui.width ?? 580);
+    panel.style.setProperty('--main-pt', `${Math.min(16, Math.max(7, Number(ui.mainPt) || 8.5))}pt`);
+    panel.style.setProperty('--side-pt', `${Math.min(12, Math.max(6.5, Number(ui.sidePt) || 7.5))}pt`);
+    if (!dragging) setWidth(ui.width ?? 760);
     const theme = ui.theme === 'dark' || ui.theme === 'light' ? ui.theme : 'auto';
     wrap.classList.remove('t-auto', 't-dark', 't-light');
     wrap.classList.add(`t-${theme}`);
     wrap.classList.toggle('left', ui.dock === 'left');
+    if (!dragging) {
+      applyPanelPos();
+      applyPillPos();
+    }
   }
 
   const persistUi = (patch) => { try { chrome.runtime.sendMessage({ type: 'setUi', ...patch }).catch(() => {}); } catch { /* ignore */ } };
 
   function setWidth(w) {
-    ui.width = Math.round(Math.min(WIDTH_MAX, Math.max(WIDTH_MIN, Number(w) || 580)));
+    ui.width = Math.round(Math.min(WIDTH_MAX, Math.max(WIDTH_MIN, Number(w) || 760)));
     panel.style.setProperty('--w', `${ui.width}px`);
     grip.setAttribute('aria-valuenow', String(ui.width));
   }
 
   function setDock(side) {
-    if (ui.dock === side) return;
+    if (ui.dock === side && !ui.panelPos) return;
     ui.dock = side;
+    ui.panelPos = null;
     paintUi();
-    persistUi({ dock: side });
+    persistUi({ dock: side, panelPos: null });
   }
 
   function wireResize() {
-    const move = (e) => setWidth(ui.dock === 'left' ? e.clientX - 12 : innerWidth - 12 - e.clientX);
+    let startRight = 0;
+    const move = (e) => {
+      if (ui.panelPos) {
+        if (ui.dock === 'left') {
+          setWidth(e.clientX - ui.panelPos.x);
+        } else {
+          const nextW = Math.round(Math.min(WIDTH_MAX, Math.max(WIDTH_MIN, startRight - e.clientX)));
+          setWidth(nextW);
+          ui.panelPos = { x: Math.max(8, startRight - nextW), y: ui.panelPos.y };
+          applyPanelPos();
+        }
+      } else {
+        setWidth(ui.dock === 'left' ? e.clientX - 12 : innerWidth - 12 - e.clientX);
+      }
+    };
     const up = () => {
       dragging = false;
       wrap.classList.remove('resizing');
       shield.classList.remove('on');
+      shield.style.cursor = '';
       grip.classList.remove('drag');
       window.removeEventListener('mousemove', move, true);
       window.removeEventListener('mouseup', up, true);
-      persistUi({ width: ui.width });
+      persistUi(ui.panelPos ? { width: ui.width, panelPos: ui.panelPos } : { width: ui.width });
     };
     grip.addEventListener('mousedown', (e) => {
       if (e.button !== 0) return;
       e.preventDefault();
       dragging = true;
+      startRight = panel.getBoundingClientRect().right;
       wrap.classList.add('resizing');
       shield.classList.add('on');
+      shield.style.cursor = 'ew-resize';
       grip.classList.add('drag');
       window.addEventListener('mousemove', move, true);
       window.addEventListener('mouseup', up, true);
@@ -867,6 +935,105 @@
       saveTimer = setTimeout(() => persistUi({ width: ui.width }), 400);
     });
   }
+
+  function wirePanelDrag(headerEl) {
+    if (!headerEl) return;
+    headerEl.addEventListener('dblclick', (e) => {
+      if (e.target.closest('button, a, input')) return;
+      ui.panelPos = null;
+      applyPanelPos();
+      persistUi({ panelPos: null });
+      toast('Позиция панели сброшена');
+    });
+    headerEl.addEventListener('mousedown', (e) => {
+      if (e.button !== 0 || e.target.closest('button, a, input')) return;
+      e.preventDefault();
+      const rect = panel.getBoundingClientRect();
+      const sx = e.clientX;
+      const sy = e.clientY;
+      const ox = rect.left;
+      const oy = rect.top;
+      let moved = false;
+
+      const onMove = (ev) => {
+        if (!moved && Math.hypot(ev.clientX - sx, ev.clientY - sy) < 4) return;
+        if (!moved) {
+          moved = true;
+          dragging = true;
+          wrap.classList.add('dragging-panel');
+          shield.classList.add('on');
+          shield.style.cursor = 'grabbing';
+        }
+        ui.panelPos = { x: ox + (ev.clientX - sx), y: oy + (ev.clientY - sy) };
+        applyPanelPos();
+      };
+
+      const onUp = () => {
+        window.removeEventListener('mousemove', onMove, true);
+        window.removeEventListener('mouseup', onUp, true);
+        if (!moved) return;
+        dragging = false;
+        wrap.classList.remove('dragging-panel');
+        shield.classList.remove('on');
+        shield.style.cursor = '';
+        persistUi({ panelPos: ui.panelPos });
+      };
+
+      window.addEventListener('mousemove', onMove, true);
+      window.addEventListener('mouseup', onUp, true);
+    });
+  }
+
+  function wirePillDrag() {
+    if (!pill) return;
+    let suppressClick = false;
+    pill.addEventListener('click', (e) => {
+      if (suppressClick) { e.preventDefault(); e.stopImmediatePropagation(); suppressClick = false; return; }
+      show(!visible);
+    });
+    pill.addEventListener('mousedown', (e) => {
+      if (e.button !== 0) return;
+      e.preventDefault();
+      const rect = pill.getBoundingClientRect();
+      const sx = e.clientX;
+      const sy = e.clientY;
+      const ox = rect.left;
+      const oy = rect.top;
+      let moved = false;
+
+      const onMove = (ev) => {
+        if (!moved && Math.hypot(ev.clientX - sx, ev.clientY - sy) < 4) return;
+        if (!moved) {
+          moved = true;
+          pill.classList.add('dragging');
+          shield.classList.add('on');
+          shield.style.cursor = 'grabbing';
+        }
+        ui.pillPos = { x: ox + (ev.clientX - sx), y: oy + (ev.clientY - sy) };
+        applyPillPos();
+      };
+
+      const onUp = () => {
+        window.removeEventListener('mousemove', onMove, true);
+        window.removeEventListener('mouseup', onUp, true);
+        if (!moved) return;
+        pill.classList.remove('dragging');
+        shield.classList.remove('on');
+        shield.style.cursor = '';
+        suppressClick = true;
+        setTimeout(() => { suppressClick = false; }, 0);
+        persistUi({ pillPos: ui.pillPos });
+      };
+
+      window.addEventListener('mousemove', onMove, true);
+      window.addEventListener('mouseup', onUp, true);
+    });
+  }
+
+  window.addEventListener('resize', () => {
+    applyPanelPos();
+    applyPillPos();
+  }, { passive: true });
 
   function wireAsk() {
     askInput.addEventListener('keydown', (e) => {
@@ -1425,9 +1592,30 @@
     let titles = [];
     let parts = [];
     let finished = [];
+    let thinking = [];
     let complete = false;
     let scaffoldReady = false;
     const lastSecSrc = [];
+
+    const updateStreamStatus = () => {
+      if (complete) return;
+      if (titles.length <= 1) {
+        if (parts[0]) card.status.textContent = 'пишу…';
+        else if (thinking[0]) card.status.textContent = '🧠 думаю…';
+        else card.status.textContent = 'думаю…';
+        return;
+      }
+      const doneN = finished.filter(Boolean).length;
+      const writeN = parts.filter((p, i) => p && !finished[i]).length;
+      const thinkN = thinking.filter((t, i) => t && !parts[i] && !finished[i]).length;
+      const segs = [];
+      if (doneN) segs.push(`${doneN} ✓`);
+      if (writeN) segs.push(`${writeN} ✍️`);
+      if (thinkN) segs.push(`${thinkN} 🧠`);
+      card.status.textContent = segs.length
+        ? `${titles.length} пот.: ${segs.join(' · ')}`
+        : `${titles.length} пот. старт…`;
+    };
 
     const compose = () => titles.map((t, i) => {
       const head = t ? `## ${t}\n` : '';
@@ -1480,12 +1668,12 @@
         const secEl = card.body.querySelector(`.rx-sec[data-sec="${i}"]`);
         if (!secEl) return;
         const isFailed = Array.isArray(card.failed) && card.failed.includes(i);
-        const badgeIcon = isFailed ? '⚠️' : (finished[i] ? '✓' : (rawSrc ? '✍️' : '⏳'));
+        const badgeIcon = isFailed ? '⚠️' : (finished[i] ? '✓' : (rawSrc ? '✍️' : (thinking[i] ? '🧠' : '⏳')));
         const head = title
           ? `<div class="rx-sec-head"><h4>${esc(title)}</h4><span class="rx-sec-badge" title="Статус потока">${badgeIcon}</span>${isFailed ? `<button type="button" class="rx-sec-retry" data-sec-retry="${i}" title="Повторить этот раздел">↻ Повторить</button>` : ''}</div>`
           : '';
         const cleaned = rawSrc ? take(rawSrc, title) : '';
-        const stateKey = `${finished[i]}::${isFailed}::${cleaned}`;
+        const stateKey = `${finished[i]}::${!!thinking[i]}::${isFailed}::${cleaned}`;
         if (lastSecSrc[i] !== stateKey) {
           lastSecSrc[i] = stateKey;
           if (!rawSrc) {
@@ -1589,15 +1777,21 @@
         const sub = subsetIdx?.length ? subsetIdx.filter((i) => i < titles.length) : null;
         parts = titles.map((_, i) => (sub && !sub.includes(i) ? (prevSec?.parts?.[i] || '') : ''));
         finished = titles.map((_, i) => !!(sub && !sub.includes(i)));
+        thinking = titles.map(() => false);
         card.titles = titles; card.parts = parts; card.finished = finished;
-        card.status.textContent = titles.length > 1 ? `0/${titles.length}…` : 'думаю…';
+        updateStreamStatus();
         paintNow();
+      } else if (m.type === 'thinking') {
+        thinking[m.section] = true;
+        updateStreamStatus();
+        schedulePaint();
       } else if (m.type === 'delta' || m.type === 'section') {
         parts[m.section] = m.text;
+        thinking[m.section] = false;
         if (m.type === 'section') finished[m.section] = true;
+        if (mode === 'page' && m.section === 4 && m.type === 'section') lastSecSrc.length = 0;
         card.text = compose();
-        const n = finished.filter(Boolean).length;
-        card.status.textContent = titles.length > 1 ? `пишу ${n}/${titles.length}…` : 'пишу…';
+        updateStreamStatus();
         schedulePaint();
       } else if (m.type === 'done') {
         card.el.querySelectorAll('.err').forEach((n) => n.remove());
@@ -1869,8 +2063,8 @@
   }
 
   async function initPageFlow({ waitStable = true } = {}) {
-    if (waitStable) await waitForDomStable(350, 1400);
-    const bundle = await ensureBundleReady(3800);
+    if (waitStable) await waitForDomStable(250, 1000);
+    const bundle = await ensureBundleReady(1200);
     if (ui.autoSummary && autoDoneFor !== location.href && eligibleForSummary()) {
       if (document.visibilityState === 'visible') {
         autoDoneFor = location.href;
@@ -1908,7 +2102,7 @@
       return slackFeedback('highlight');
     }
     if (mode === 'overview' && !p) {
-      const bundle = await ensureBundleReady(3800);
+      const bundle = await ensureBundleReady(1500);
       return run('overview', bundle.mainPage.markdown, '', null, { bundle });
     }
     if (!p) return;
