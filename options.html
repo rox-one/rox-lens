@@ -64,12 +64,16 @@
 </select>
 <label for="baseUrl">Базовый URL</label><input id="baseUrl" type="text">
 <div class="row">
-  <div><label for="model">Модель</label><input id="model" type="text"></div>
-  <div><label for="temperature">Температура</label><input id="temperature" type="number" min="0" max="1.5" step="0.1"></div>
+  <div><label for="model">Основная модель (Главное, Внедрение, Чат)</label><input id="model" type="text"></div>
+  <div><label for="fastModel">Быстрая модель (Q&amp;A, Контент, Глоссарий — опц.)</label><input id="fastModel" type="text" placeholder="По умолчанию как основная"></div>
 </div>
 <div class="row">
+  <div><label for="temperature">Температура</label><input id="temperature" type="number" min="0" max="1.5" step="0.1"></div>
   <div><label for="maxSectionTokens">Максимум токенов на раздел</label><input id="maxSectionTokens" type="number" min="256" max="16384" step="256"></div>
+</div>
+<div class="row">
   <div><label for="maxParallelStreams">Параллельных потоков генерации (1–8)</label><input id="maxParallelStreams" type="number" min="1" max="8" step="1"></div>
+  <div></div>
 </div>
 <label class="check"><input id="prefetch" type="checkbox"> Предзагрузка: запускать TL;DR уже при выделении текста, чтобы <kbd>q</kbd> открывался мгновенно</label>
 <label for="apiKey">API-ключ</label><input id="apiKey" type="password" autocomplete="off">
@@ -84,6 +88,7 @@
 </div>
 <div><label for="maxSubpages">Лимит подстраниц на домен/раздел</label><input id="maxSubpages" type="number" min="0" max="60" step="1"></div>
 <label class="check"><input id="autoCrawlSubpages" type="checkbox"> Автоматически собирать подстраницы и разделы из навигации (пул concurrency = 6 + кэш в IndexedDB)</label>
+<label for="skipHostsExtra">Исключить домены из авто-анализа (через запятую или пробел, поддержка <code>*.domain.com</code>)</label><input id="skipHostsExtra" type="text" placeholder="intranet.local, *.staging.example.com">
 
 <h2>Ответы</h2>
 <label for="language">Язык</label>
@@ -98,6 +103,7 @@
 
 <h2 id="obsidian">Obsidian — автоматическая база знаний</h2>
 <label class="check"><input id="obsidianEnabled" type="checkbox"> Автоматически сохранять каждую посещённую страницу в Obsidian (группировка по дням <code>YYYY-MM-DD/domain/</code>, индексы дня и домена)</label>
+<label class="check"><input id="obsidianSkipUnchanged" type="checkbox"> Не перезаписывать заметку за сегодня в Obsidian, если хэш контента не изменился</label>
 <label for="obsidianMode">Транспорт сохранения</label>
 <select id="obsidianMode">
   <option value="downloads">Тихая синхронизация папки (chrome.downloads — без окон и лишних кликов)</option>
@@ -185,9 +191,20 @@
   <div class="guide-item"><strong>Спойлер Entities + URLs:</strong> внизу каждой карточки и заметки — 100% сущностей и всех URL страницы + машиночитаемый <code>```json```</code> блок.</div>
 </div>
 
-<h2>Данные</h2>
+<h2 id="knowledge">База знаний и данные</h2>
+<div class="muted" style="margin-bottom:8px">Локальный полнотекстовый поиск по сохранённым страницам, глоссарию и истории в IndexedDB: <span id="storageStats">…</span></div>
+<div class="row" style="grid-template-columns:1fr auto">
+  <div><input id="kbSearchInput" type="text" placeholder="Поиск по базе знаний (домен, заголовок, термин, ключевые слова)…"></div>
+  <div><button id="kbSearchBtn" type="button" style="margin-top:0">Найти</button></div>
+</div>
+<ul id="kbResults" style="font-size:13px;padding-left:18px;margin:8px 0 12px"></ul>
+<div class="row">
+  <div><label for="auditRetentionDays">Хранение Audit Log и подстраниц, дней (1–3650)</label><input id="auditRetentionDays" type="number" min="1" max="3650" step="1"></div>
+  <div style="display:flex;align-items:flex-end"><button id="pruneStorage" type="button">Очистить устаревшее</button><span id="pruneOut" class="out"></span></div>
+</div>
 <button id="export">Экспорт подсветок (JSON)</button>
-<button id="exportAuditLog">Экспорт полного лога из IndexedDB (JSON)</button><span id="exportOut" class="out"></span>
+<button id="exportAuditLog">Экспорт полного лога (JSON)</button>
+<button id="exportAuditNDJSON" type="button">Экспорт Audit Log (NDJSON)</button><span id="exportOut" class="out"></span>
 <div style="margin-top:22px"><button id="save" class="primary">Сохранить</button><span id="saveOut" class="out"></span></div>
 <script src="lib/shared.js"></script>
 <script src="options.js"></script>
