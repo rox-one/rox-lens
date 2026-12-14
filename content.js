@@ -106,16 +106,39 @@
     let code = [];
     const flushPara = () => { if (para.length) { html += `<p>${inline(para.join(' '), glossary)}</p>`; para = []; } };
     const closeLists = (to = -1) => { while (stack.length && stack[stack.length - 1].indent > to) html += `</li></${stack.pop().type}>`; };
-    for (const raw of lines) {
+    const splitRow = (row) => row.trim().replace(/^\|/, '').replace(/\|$/, '').split(/(?<!\\)\|/).map((c) => c.trim().replace(/\\\|/g, '|'));
+    const isTableSep = (row) => /^\s*\|?(?:\s*:?-{2,}:?\s*\|)+\s*(?::?-{2,}:?\s*\|?)?\s*$/.test(row);
+
+    for (let idx = 0; idx < lines.length; idx++) {
+      const raw = lines[idx];
       if (inCode) {
         if (/^\s*```/.test(raw)) {
-          html += `<pre data-lang="${esc(codeLang)}"><code>${esc(code.join('\n'))}</code></pre>`;
+          html += `<div class="rx-pre-wrap"><button type="button" class="rx-code-copy" title="Копировать код">Копировать</button><pre data-lang="${esc(codeLang)}"><code>${esc(code.join('\n'))}</code></pre></div>`;
           code = []; codeLang = ''; inCode = false;
         } else code.push(raw);
         continue;
       }
       const fenceStart = raw.match(/^\s*```([a-zA-Z0-9_-]*)/);
       if (fenceStart) { flushPara(); closeLists(); inCode = true; codeLang = fenceStart[1] || ''; continue; }
+
+      // GFM pipe tables
+      if (raw.includes('|') && idx + 1 < lines.length && isTableSep(lines[idx + 1])) {
+        flushPara(); closeLists();
+        const headers = splitRow(raw);
+        const aligns = splitRow(lines[idx + 1]).map((s) => (s.startsWith(':') && s.endsWith(':') ? 'center' : (s.endsWith(':') ? 'right' : 'left')));
+        idx += 2;
+        const rows = [];
+        while (idx < lines.length && lines[idx].includes('|') && lines[idx].trim() && !/^\s*```/.test(lines[idx])) {
+          rows.push(splitRow(lines[idx]));
+          idx++;
+        }
+        idx--;
+        const ths = headers.map((h, ci) => `<th style="text-align:${aligns[ci] || 'left'}">${inline(h, glossary)}</th>`).join('');
+        const trs = rows.map((r) => `<tr>${headers.map((_, ci) => `<td style="text-align:${aligns[ci] || 'left'}">${inline(r[ci] || '', glossary)}</td>`).join('')}</tr>`).join('');
+        html += `<div class="rx-table-wrap"><table><thead><tr>${ths}</tr></thead>${trs ? `<tbody>${trs}</tbody>` : ''}</table></div>`;
+        continue;
+      }
+
       const li = raw.match(/^(\s*)([-*+]|\d+[.)])\s+(.*)$/);
       if (li) {
         flushPara();
@@ -127,7 +150,13 @@
           const t2 = stack[stack.length - 1];
           if (t2 && t2.indent === indent) html += '</li><li>'; else { html += `<${type}><li>`; stack.push({ type, indent }); }
         }
-        html += inline(li[3], glossary);
+        const taskMatch = li[3].match(/^\[( |x|X)\]\s+(.*)$/);
+        if (taskMatch) {
+          const checked = taskMatch[1].toLowerCase() === 'x';
+          html += `<label class="rx-task"><input type="checkbox" disabled${checked ? ' checked' : ''}><span>${inline(taskMatch[2], glossary)}</span></label>`;
+        } else {
+          html += inline(li[3], glossary);
+        }
         continue;
       }
       const h = raw.match(/^(#{1,6})\s+(.*)$/);
@@ -141,7 +170,7 @@
     }
     flushPara();
     closeLists();
-    if (inCode) html += `<pre data-lang="${esc(codeLang)}"><code>${esc(code.join('\n'))}</code></pre>`;
+    if (inCode) html += `<div class="rx-pre-wrap"><button type="button" class="rx-code-copy" title="Копировать код">Копировать</button><pre data-lang="${esc(codeLang)}"><code>${esc(code.join('\n'))}</code></pre></div>`;
     return html;
   }
 
@@ -152,6 +181,7 @@
   let bundleCrawlUrl = '';
   let bundleCrawledUrl = '';
   let subpageLoadingText = '';
+  let streamProgressText = '';
   let tabChatHistory = [];
   let latestPageSummaryText = '';
 
@@ -159,9 +189,10 @@
     const url = location.href;
     const title = document.title;
     const mainMd = EXT.extractFullPageMarkdown ? EXT.extractFullPageMarkdown(document, url) : ((document.body?.innerText || '').trim());
+    const signalMd = EXT.extractSignalMarkdown ? EXT.extractSignalMarkdown(document, url) : mainMd;
     const extracted = EXT.extractAllUrlsAndEntities ? EXT.extractAllUrlsAndEntities(document, url, []) : { urls: [], entities: [], mainMarkdown: mainMd };
     currentPageBundle = {
-      mainPage: { url, title, markdown: mainMd },
+      mainPage: { url, title, markdown: mainMd, signalMarkdown: signalMd },
       subpages: [],
       urls: extracted.urls || [],
       entities: extracted.entities || [],
@@ -201,7 +232,10 @@
 
   function applySubpagesSnapshot(subpages, loading = false, total = 0) {
     if (!currentPageBundle) return;
-    const listSub = Array.isArray(subpages) ? subpages.filter((s) => s && s.markdown) : [];
+    const rawSub = Array.isArray(subpages) ? subpages.filter((s) => s && s.markdown) : [];
+    const listSub = EXT.dedupeSubpageBoilerplate
+      ? EXT.dedupeSubpageBoilerplate(currentPageBundle.mainPage.markdown, rawSub)
+      : rawSub;
     const extracted = EXT.extractAllUrlsAndEntities
       ? EXT.extractAllUrlsAndEntities(document, location.href, listSub)
       : { urls: currentPageBundle.urls, entities: currentPageBundle.entities };
@@ -287,7 +321,7 @@
     return p;
   }
 
-  async function ensureBundleReady(softTimeoutMs = 3800) {
+  async function ensureBundleReady(softTimeoutMs = 650) {
     const targetUrl = location.href;
     if (ui.autoCrawlSubpages !== false && EXT.crawlSubpages && bundleCrawledUrl !== targetUrl) {
       const p = (bundleCrawlPromise && bundleCrawlUrl === targetUrl)
@@ -316,10 +350,10 @@
   let activeCard = null;
 
   const ui = {
-    opacity: 0.8, width: 760, theme: 'auto', dock: 'right', panelPos: null, pillPos: null, slackMode: 'off',
+    opacity: 0.8, width: 760, panelHeight: null, theme: 'auto', dock: 'right', panelPos: null, pillPos: null, slackMode: 'off',
     sendHighlights: true, sendSnippets: true, sendAutoSummaries: true, mainPt: 8.5, sidePt: 7.5,
     keysRequirePanel: false, maxContextChars: 300000, summaryContextChars: 56000, autoCrawlSubpages: true, maxSubpages: 20,
-    maxParallelStreams: 6, obsidianEnabled: true, obsidianMode: 'downloads'
+    maxParallelStreams: 6, obsidianEnabled: true, obsidianMode: 'downloads', domainRules: {}, skipHostsExtra: ''
   };
 
   const DARK = `--glass:18,18,20;--ink:255,255,255;--fg:#f1f1f3;--muted:#b4b5bc;--strong:#fff;--acc:#fff;--acc-fg:#fff;
@@ -340,12 +374,12 @@
   @media (prefers-color-scheme:light){.lens.t-auto{${LIGHT}}}
   :focus-visible{outline:2px solid var(--focus);outline-offset:2px}
   .panel{--main-pt:8.5pt;--side-pt:7.5pt;position:fixed;top:12px;right:12px;bottom:12px;width:var(--w,760px);max-width:calc(100vw - 16px);box-sizing:border-box;
-    background:rgba(var(--glass),var(--a,.8));backdrop-filter:blur(16px) saturate(150%);-webkit-backdrop-filter:blur(16px) saturate(150%);
+    container:lenshost/inline-size;background:rgba(var(--glass),var(--a,.8));backdrop-filter:blur(16px) saturate(150%);-webkit-backdrop-filter:blur(16px) saturate(150%);
     color:var(--fg);border:1px solid rgba(var(--ink),.12);border-radius:16px;box-shadow:0 12px 40px var(--shadow);
     font:300 12.5px/1.48 ${SANS};-webkit-font-smoothing:antialiased;display:flex;flex-direction:column;
     z-index:2147483647;opacity:0;visibility:hidden;transform:translateX(16px);pointer-events:none;transition:opacity .16s ease,transform .16s ease}
   .left .panel{right:auto;left:12px;transform:translateX(-16px)}
-  .panel.floating{right:auto;bottom:auto;transform:none;height:calc(100vh - 24px);max-height:calc(100vh - 16px)}
+  .panel.floating{right:auto;bottom:auto;transform:none;height:var(--panel-h,calc(100vh - 24px));max-height:calc(100vh - 16px)}
   .panel.on,.panel.is-open{opacity:1;visibility:visible;transform:none;pointer-events:auto}
   .resizing .panel,.dragging-panel .panel{transition:none;user-select:none}
   .grip{position:absolute;top:16px;bottom:16px;left:-5px;width:10px;border-radius:3px;cursor:ew-resize;z-index:5;transition:background .12s ease}
@@ -353,10 +387,17 @@
   .grip:hover,.grip:focus-visible,.grip.drag{background:rgba(var(--ink),.4)}
   .grip::after{content:"";position:absolute;inset:16px 4px;border-radius:1px;background:rgba(var(--ink),.25)}
   .grip:hover::after,.grip:focus-visible::after,.grip.drag::after{background:rgba(var(--ink),.55)}
+  .grip-b,.grip-se{display:none;position:absolute;z-index:6}
+  .panel.floating .grip-b{display:block;left:18px;right:18px;bottom:-5px;height:10px;cursor:ns-resize;border-radius:3px}
+  .panel.floating .grip-b:hover,.panel.floating .grip-b.drag{background:rgba(var(--ink),.3)}
+  .panel.floating .grip-se{display:block;left:-5px;bottom:-5px;width:14px;height:14px;cursor:nesw-resize;border-radius:4px}
+  .left .panel.floating .grip-se{left:auto;right:-5px;cursor:nwse-resize}
+  .panel.floating .grip-se:hover,.panel.floating .grip-se.drag{background:rgba(var(--ink),.4)}
   .shield{position:fixed;inset:0;z-index:2147483647;cursor:ew-resize;display:none;pointer-events:none}
   .shield.on{display:block;pointer-events:auto}
-  header{position:relative;z-index:35;display:flex;align-items:center;gap:6px;min-height:42px;box-sizing:border-box;padding:6px 8px 6px 12px;border-bottom:1px solid rgba(var(--ink),.08);cursor:grab;user-select:none}
+  header{position:relative;z-index:35;display:flex;align-items:center;gap:6px;min-height:42px;box-sizing:border-box;padding:6px 8px 6px 10px;border-bottom:1px solid rgba(var(--ink),.08);cursor:grab;user-select:none}
   .dragging-panel header{cursor:grabbing}
+  header .drag-dots{color:var(--muted);font-size:12px;letter-spacing:-1px;line-height:1;opacity:.65;flex:none}
   header button{cursor:pointer}
   header .logo{width:20px;height:20px;border-radius:5px;flex:none;display:block;box-shadow:0 0 0 1px rgba(var(--ink),.12)}
   header .brand{font-weight:500;color:var(--strong);white-space:nowrap}
@@ -367,11 +408,14 @@
   .htools,.hbtns{display:flex;gap:4px;flex:none;align-items:center}
   .hbtn-txt{all:unset;box-sizing:border-box;padding:4px 8px;border-radius:7px;font:500 11px/16px ${SANS};color:var(--muted);cursor:pointer;border:1px solid rgba(var(--ink),.12);white-space:nowrap}
   .hbtn-txt:hover,.hbtn-txt.active{background:rgba(var(--ink),.08);color:var(--strong)}
+  .hbtn-txt[data-domain-mode="manual"]{border-color:rgba(224,168,0,.45);color:var(--strong)}
+  .hbtn-txt[data-domain-mode="never"]{border-color:rgba(229,72,77,.45);color:var(--err)}
   .hbtn{all:unset;box-sizing:border-box;width:32px;height:32px;display:inline-flex;align-items:center;justify-content:center;
     border-radius:8px;color:var(--muted);cursor:pointer;transition:background .12s ease,color .12s ease}
-  .hbtn:hover{background:rgba(var(--ink),.08);color:var(--strong)}
+  .hbtn:hover,.hbtn.active{background:rgba(var(--ink),.08);color:var(--strong)}
   .hbtn:focus-visible{outline:2px solid var(--focus);outline-offset:0;color:var(--strong)}
   .hbtn svg{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:1.5;stroke-linecap:round;stroke-linejoin:round}
+  @container lenshost (max-width:520px){header .brand,header .host{display:none}.hbtn-txt{padding:3px 6px;font-size:10.5px}}
   .legend-pop{position:absolute;top:52px;right:12px;left:12px;z-index:45;background:rgb(var(--glass));border:1px solid rgba(var(--ink),.18);
     border-radius:12px;padding:12px 14px;box-shadow:0 12px 32px var(--shadow);display:none;pointer-events:none;font-size:12px}
   .legend-pop.on{display:block;pointer-events:auto}
@@ -397,11 +441,15 @@
   .ask-pin.on{display:inline-flex}
   .ask-pin button{all:unset;cursor:pointer;padding:0 4px;border-radius:4px;font-weight:600}
   .ask-pin button:hover{background:rgba(var(--ink),.14)}
-  .ask input{all:unset;box-sizing:border-box;display:block;width:100%;padding:8px 12px;border-radius:8px;
-    background:rgba(var(--ink),.06);border:1px solid rgba(var(--ink),.12);color:var(--fg);font:300 13px/1.4 ${SANS};transition:border-color .12s ease}
-  .ask input::placeholder{color:var(--muted)}
-  .ask input:focus{border-color:rgba(var(--ink),.5);outline:none}
-  .ask input:focus-visible{outline:2px solid var(--focus);outline-offset:2px}
+  .ask-chips{display:flex;flex-wrap:wrap;gap:4px;margin-bottom:6px}
+  .ask-chip{all:unset;cursor:pointer;padding:2px 8px;border-radius:999px;font:500 10.5px/16px ${SANS};color:var(--muted);
+    background:rgba(var(--ink),.05);border:1px solid rgba(var(--ink),.1)}
+  .ask-chip:hover{background:var(--acc-soft);color:var(--strong)}
+  .ask textarea{all:unset;box-sizing:border-box;display:block;width:100%;min-height:34px;max-height:110px;overflow-y:auto;padding:7px 11px;border-radius:8px;
+    background:rgba(var(--ink),.06);border:1px solid rgba(var(--ink),.12);color:var(--fg);font:300 13px/1.4 ${SANS};transition:border-color .12s ease;resize:none;white-space:pre-wrap}
+  .ask textarea::placeholder{color:var(--muted)}
+  .ask textarea:focus{border-color:rgba(var(--ink),.5);outline:none}
+  .ask textarea:focus-visible{outline:2px solid var(--focus);outline-offset:2px}
   footer{padding:8px 12px;border-top:1px solid rgba(var(--ink),.08);color:var(--muted);font-size:12px;display:flex;flex-wrap:wrap;gap:4px 12px}
   kbd{font:12px ${MONO};background:rgba(var(--ink),.1);border:1px solid rgba(var(--ink),.16);border-radius:4px;padding:0 4px;color:var(--strong)}
   .card{position:relative;background:rgba(var(--ink),.05);border:1px solid rgba(var(--ink),.08);border-radius:12px;padding:10px 14px;margin:6px 0;animation:in .18s ease}
@@ -409,7 +457,10 @@
   .rx-card-header{position:relative;z-index:30;pointer-events:auto}
   .meta{display:flex;justify-content:space-between;align-items:center;gap:8px;min-height:24px;margin-bottom:2px;font-size:12px;color:var(--muted);text-transform:uppercase;letter-spacing:.04em}
   .meta b{color:var(--strong);font-weight:500;background:var(--acc-soft);padding:2px 8px;border-radius:999px;white-space:nowrap}
-  .status{font-variant-numeric:tabular-nums;text-transform:none;margin-left:auto}
+  .status{font-variant-numeric:tabular-nums;text-transform:none;margin-left:auto;display:inline-flex;align-items:center;gap:6px}
+  .obs-badge{all:unset;cursor:pointer;padding:1px 6px;border-radius:999px;font-size:11px;border:1px solid rgba(var(--ink),.16);background:rgba(var(--ink),.06);color:var(--strong)}
+  .obs-badge:hover{background:var(--acc-soft)}
+  .obs-badge.err{border-color:rgba(229,72,77,.45);color:var(--err)}
   .tools{position:relative;z-index:30;margin:6px 0 0 auto;display:flex;flex-wrap:wrap;gap:3px;padding:2px;border-radius:8px;
     background:rgba(var(--glass),.96);border:1px solid rgba(var(--ink),.12);box-shadow:0 4px 12px var(--shadow);
     opacity:.85;pointer-events:auto;transition:opacity .12s ease;width:fit-content}
@@ -418,6 +469,7 @@
     font:500 11px/16px ${SANS};color:var(--muted);cursor:pointer;white-space:nowrap;pointer-events:auto}
   .tools button[data-act=close]{padding:4px}
   .tools button[data-act=pin-ask].active{background:var(--mark-bg);color:var(--strong)}
+  .card.is-done .tools button[data-act=stop]{display:none!important}
   .tools button:hover{background:rgba(var(--ink),.08);color:var(--strong)}
   .tools button:focus-visible{outline:2px solid var(--focus);outline-offset:0;color:var(--strong)}
   .tools svg{width:12px;height:12px;fill:none;stroke:currentColor;stroke-width:1.6;stroke-linecap:round;stroke-linejoin:round}
@@ -431,10 +483,25 @@
   .src[role=button]:hover{background:var(--mark-bg)}
   .src.q{border-left-color:rgba(var(--ink),.3);background:rgba(var(--ink),.05);color:var(--fg)}
   .rx-card-body{margin-top:6px}
+  .rx-sec-nav{display:flex;flex-wrap:wrap;gap:4px;margin:0 0 8px}
+  .rx-sec-pill{all:unset;cursor:pointer;padding:2px 8px;border-radius:999px;font:500 10.5px/16px ${SANS};color:var(--muted);
+    background:rgba(var(--ink),.05);border:1px solid rgba(var(--ink),.1)}
+  .rx-sec-pill:hover{background:var(--acc-soft);color:var(--strong)}
   .body{font:300 var(--main-pt)/1.46 ${SANS}}
   .body p{margin:4px 0}.body ul,.body ol{margin:3px 0;padding-left:18px}.body li{margin:3px 0}
   .body code{font:11px ${MONO};background:rgba(var(--ink),.08);padding:0 4px;border-radius:4px}
-  .body pre{background:rgba(var(--ink),.06);padding:7px 9px;border-radius:8px;overflow:auto;position:relative;font-size:11px}
+  .rx-pre-wrap{position:relative;margin:6px 0}
+  .rx-code-copy{all:unset;position:absolute;top:5px;right:6px;z-index:2;cursor:pointer;padding:2px 6px;border-radius:5px;
+    font:500 10px/14px ${SANS};background:rgba(var(--glass),.85);border:1px solid rgba(var(--ink),.16);color:var(--fg);opacity:.75}
+  .rx-pre-wrap:hover .rx-code-copy,.rx-code-copy:focus-visible{opacity:1;background:var(--acc-soft)}
+  .body pre{background:rgba(var(--ink),.06);padding:7px 9px;border-radius:8px;overflow:auto;position:relative;font-size:11px;margin:0}
+  .rx-table-wrap{overflow-x:auto;margin:6px 0;border:1px solid rgba(var(--ink),.12);border-radius:8px}
+  .body table{width:100%;border-collapse:collapse;font-size:calc(var(--main-pt) * 0.94)}
+  .body th,.body td{padding:5px 8px;border-bottom:1px solid rgba(var(--ink),.08);border-right:1px solid rgba(var(--ink),.06);vertical-align:top}
+  .body th:last-child,.body td:last-child{border-right:0}
+  .body th{background:rgba(var(--ink),.06);font-weight:600;color:var(--strong)}
+  .rx-task{display:inline-flex;align-items:flex-start;gap:6px}
+  .rx-task input{margin:3px 0 0;accent-color:var(--strong)}
   .body blockquote{margin:6px 0;padding-left:8px;border-left:2px solid rgba(var(--ink),.3);color:var(--muted)}
   .body a{color:var(--link);text-decoration:underline;text-decoration-color:rgba(var(--ink),.4);text-underline-offset:2px}
   .body strong{color:var(--strong);font-weight:600}
@@ -494,8 +561,8 @@
   .cols>.main{padding-right:12px;max-width:none}
   .cols.solo>.main{padding-right:0}
   .cols>.main>h4:first-child{font-size:calc(var(--main-pt) + 1.5pt);text-transform:none;letter-spacing:0;font-weight:600;margin:2px 0 6px}
-  @container lenspanel (max-width:480px){.cols{grid-template-columns:1fr}.cols>.main{padding-right:0;max-width:65ch}.cols>.side{margin-top:10px}}
-  .cols>.side{background:rgba(var(--ink),.045);border:1px solid rgba(var(--ink),.09);border-radius:10px;padding:8px 10px;
+  @container lenspanel (max-width:480px){.cols{grid-template-columns:1fr}.cols>.main{padding-right:0;max-width:65ch}.cols>.side{margin-top:10px;position:static;max-height:none}}
+  .cols>.side{position:sticky;top:8px;max-height:calc(100vh - 140px);overflow-y:auto;background:rgba(var(--ink),.045);border:1px solid rgba(var(--ink),.09);border-radius:10px;padding:8px 10px;
     font-size:var(--side-pt);font-weight:400;line-height:1.55;color:var(--fg);hyphens:auto;text-wrap:pretty}
   .side h4{font-size:var(--side-pt);margin:0 0 4px;letter-spacing:.06em}
   .side h5{font-size:var(--side-pt);margin:8px 0 4px;font-weight:600;letter-spacing:.05em;text-transform:uppercase;color:var(--strong)}
@@ -509,6 +576,9 @@
   .note:before{content:"↳";color:var(--muted);margin-right:3px}
   .gloss{margin-top:8px;border-top:1px solid rgba(var(--ink),.1);padding-top:6px}
   .gloss:first-child{margin-top:0;border-top:0;padding-top:0}
+  .gloss-filter{all:unset;box-sizing:border-box;width:100%;margin:4px 0 6px;padding:4px 7px;border-radius:6px;
+    border:1px solid rgba(var(--ink),.14);background:rgba(var(--ink),.05);font-size:11px;color:var(--fg)}
+  .gloss-filter:focus{border-color:rgba(var(--ink),.4)}
   .gloss-card{margin:6px 0;padding:6px 7px;border-radius:6px;background:rgba(var(--ink),.04);border:1px solid rgba(var(--ink),.08)}
   .gloss-card .gc-term{font-weight:600;color:var(--strong);display:flex;align-items:center;justify-content:space-between;gap:4px}
   .gloss-card .gc-kind{font-size:9px;text-transform:uppercase;padding:0 4px;border-radius:4px;background:var(--acc-soft);color:var(--muted)}
@@ -556,7 +626,9 @@
     'pin-ask': '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 3.5h10v7H6l-3 2.5z"/></svg>',
     again: '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M13.5 8a5.5 5.5 0 1 1-1.7-4"/><path d="M13.5 2v3.5H10"/></svg>',
     fold: '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 6l4 4 4-4"/></svg>',
+    stop: '<svg viewBox="0 0 16 16" aria-hidden="true"><rect x="4" y="4" width="8" height="8" rx="1"/></svg>',
     close: '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8"/></svg>',
+    pin: '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M5 2.5h6l-1 4.5 2 2v1H4v-1l2-2-1-4.5zM8 10v4"/></svg>',
     settings: '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 4.5h6M12.5 4.5h1M2.5 11.5h1M7.5 11.5h6"/><circle cx="10.5" cy="4.5" r="2"/><circle cx="5.5" cy="11.5" r="2"/></svg>',
     hide: '<svg viewBox="0 0 16 16" aria-hidden="true"><rect x="2" y="2.5" width="12" height="11" rx="2"/><path d="M10 2.5v11"/><path d="M5.5 6.5 7 8l-1.5 1.5"/></svg>'
   };
@@ -567,9 +639,17 @@
     ['obsidian', 'Obsidian', 'Сохранить карточку в Obsidian'],
     ['pin-ask', 'По карточке', 'Ответить по этой карточке'],
     ['again', 'Заново', 'Сгенерировать заново'],
+    ['stop', 'Стоп', 'Остановить генерацию'],
     ['fold', 'Свернуть', 'Свернуть или развернуть'],
     ['close', '', 'Закрыть карточку']
   ].map(([act, label, title]) => `<button type="button" data-act="${act}" title="${title}" aria-label="${title}">${ICONS[act]}${label ? `<span>${label}</span>` : ''}</button>`).join('');
+
+  const ASK_QUICK_PROMPTS = [
+    ['Суть 3 строками', 'Дай краткую суть всей страницы в 3 ключевых тезисах с фактами.'],
+    ['Что внедрить', 'Какие конкретные идеи, паттерны и шаги из этого материала стоит внедрить в первую очередь и как?'],
+    ['Подводные камни', 'Какие риски, ограничения, узкие места и trade-offs есть у описанного подхода?'],
+    ['План действий', 'Составь пошаговый практический чек-лист действий по итогам изучения этой страницы.']
+  ];
 
   function ensureUI() {
     if (host) return;
@@ -587,20 +667,26 @@
     panel.setAttribute('aria-label', 'Rox Lens');
 
     const legendRows = (S.FORMATTING_LEGEND_ITEMS || []).map((item) => `<li><strong>${esc(item.label)}</strong>: ${esc(item.desc)}</li>`).join('');
+    const quickChipsHtml = ASK_QUICK_PROMPTS.map(([label, q]) => `<button type="button" class="ask-chip" data-quick-q="${esc(q)}">${esc(label)}</button>`).join('');
 
     setHTML(panel, `
       <div class="grip" role="separator" aria-orientation="vertical" aria-label="Изменить ширину панели" title="Потяните, чтобы изменить ширину" tabindex="0"
-        aria-valuemin="${WIDTH_MIN}" aria-valuemax="${WIDTH_MAX}" aria-valuenow="580"></div>
-      <header>
+        aria-valuemin="${WIDTH_MIN}" aria-valuemax="${WIDTH_MAX}" aria-valuenow="760"></div>
+      <div class="grip-b" role="separator" aria-orientation="horizontal" aria-label="Изменить высоту панели" title="Потяните, чтобы изменить высоту"></div>
+      <div class="grip-se" aria-label="Изменить ширину и высоту панели" title="Потяните, чтобы изменить размер"></div>
+      <header title="Перетащите панель; двойной клик — прикрепить обратно к краю">
+        <span class="drag-dots" aria-hidden="true">⋮⋮</span>
         <img class="logo" src="${esc(LOGO_URL)}" alt="" width="20" height="20" draggable="false">
         <span class="brand">Rox Lens</span>
         <span class="host" title="${esc(location.hostname)}">${esc(location.hostname)}</span>
         <span class="subpages-header-badge" title="Собранные подстраницы"></span>
         <span class="htools">
+          <button type="button" class="hbtn-txt" data-act="domain" data-domain-mode="auto" title="Режим авто-анализа для этого сайта (Авто → Вручную → Выкл)">Авто</button>
           <button type="button" class="hbtn-txt" data-act="legend" title="Легенда стандарта форматирования">? Разметка</button>
           <button type="button" class="hbtn-txt" data-act="daily" title="Собрать саммари за день в Obsidian">День</button>
         </span>
         <span class="hbtns">
+          <button type="button" class="hbtn" data-act="float" aria-label="Открепить / прикрепить панель" title="Плавающий режим / прикрепить к краю">${ICONS.pin}</button>
           <button type="button" class="hbtn" data-act="settings" aria-label="Настройки" title="Настройки (,)">${ICONS.settings}</button>
           <button type="button" class="hbtn" data-act="hide" aria-label="Скрыть панель" title="Скрыть панель (/)">${ICONS.hide}</button>
         </span>
@@ -615,27 +701,42 @@
         <dl class="legend" aria-label="Обозначения в ответах">
           <dt><span class="lg-key">важное</span></dt><dd>ключевой тезис / вывод</dd>
           <dt><span class="lg-tip">термин / АББР</span></dt><dd>пунктир на всех терминах: 3-блочный русский разбор при наведении</dd>
-          <dt><span class="lg-note">↳ правая (30%)</span></dt><dd>синхронизированные заметки и инженерный глоссарий</dd>
+          <dt><span class="lg-note">↳ правая (38%)</span></dt><dd>синхронизированные заметки и инженерный глоссарий</dd>
           <dt><span class="lg-sw hl-green"></span><span class="lg-sw hl-blue"></span><span class="lg-sw hl-red"></span><span class="lg-sw hl-violet"></span></dt><dd>факты · определения · риски · следствия</dd>
         </dl>
       </div></div>
       <div class="ask">
         <div class="ask-pin"><span class="ask-pin-label"></span><button type="button" class="ask-unpin" aria-label="Снять фильтр карточки" title="Снять фильтр и отвечать по всей странице">×</button></div>
-        <input type="text" placeholder="Спросить по всей странице и разделам… (Enter)" aria-label="Задать уточняющий вопрос" autocomplete="off" spellcheck="false">
+        <div class="ask-chips">${quickChipsHtml}</div>
+        <textarea rows="1" placeholder="Спросить по всей странице и разделам… (Enter — отправить, Shift+Enter — новая строка)" aria-label="Задать уточняющий вопрос" autocomplete="off" spellcheck="false"></textarea>
       </div>
       <footer><span><kbd>/</kbd> скрыть</span><span><kbd>j</kbd><kbd>k</kbd> прокрутка</span><span><kbd>c</kbd> копировать</span><span><kbd>x</kbd> очистить</span></footer>`);
 
     panel.addEventListener('mouseenter', () => { overPanel = true; });
     panel.addEventListener('mouseleave', () => { overPanel = false; });
     list = panel.querySelector('.list');
+    list.addEventListener('click', (e) => {
+      const codeBtn = e.target.closest('.rx-code-copy');
+      if (codeBtn) {
+        e.stopPropagation();
+        const code = codeBtn.parentElement?.querySelector('pre code')?.textContent || codeBtn.parentElement?.querySelector('pre')?.textContent || '';
+        navigator.clipboard.writeText(code).then(() => toast('Скопировано'), () => toast('Копирование заблокировано'));
+      }
+    });
     empty = panel.querySelector('.empty');
     grip = panel.querySelector('.grip');
-    askInput = panel.querySelector('.ask input');
+    askInput = panel.querySelector('.ask textarea');
     askPinBar = panel.querySelector('.ask-pin');
     legendPop = panel.querySelector('.legend-pop');
 
     panel.querySelector('.ask-unpin').addEventListener('click', () => {
       setPinnedCard(null);
+    });
+    panel.querySelector('.ask-chips')?.addEventListener('click', (e) => {
+      const chipBtn = e.target.closest('.ask-chip');
+      if (!chipBtn) return;
+      const q = chipBtn.getAttribute('data-quick-q');
+      if (q) askFollowUp(q);
     });
 
     const headerEl = panel.querySelector('header');
@@ -648,6 +749,8 @@
       else if (act === 'hide') show(false);
       else if (act === 'legend') toggleLegend();
       else if (act === 'daily') triggerDailySummary();
+      else if (act === 'float') toggleFloatMode();
+      else if (act === 'domain') cycleDomainRule();
     });
     legendPop.querySelector('[data-act="legend-close"]').addEventListener('click', () => toggleLegend(false));
 
@@ -819,19 +922,67 @@
     if (p && Number.isFinite(Number(p.x)) && Number.isFinite(Number(p.y))) {
       const w = Math.min(ui.width || 760, Math.max(300, innerWidth - 16));
       const x = Math.round(Math.min(Math.max(8, Number(p.x)), Math.max(8, innerWidth - w - 8)));
-      const y = Math.round(Math.min(Math.max(8, Number(p.y)), Math.max(8, innerHeight - 120)));
+      const y = Math.round(Math.min(Math.max(8, Number(p.y)), Math.max(8, innerHeight - 140)));
+      const maxH = Math.max(220, innerHeight - y - 8);
+      const rawH = ui.panelHeight ? Math.max(220, Math.min(maxH, Number(ui.panelHeight))) : Math.min(maxH, innerHeight - 24);
       panel.classList.add('floating');
       panel.style.left = `${x}px`;
       panel.style.top = `${y}px`;
       panel.style.right = 'auto';
       panel.style.bottom = 'auto';
+      panel.style.setProperty('--panel-h', `${Math.round(rawH)}px`);
     } else {
       panel.classList.remove('floating');
       panel.style.left = '';
       panel.style.top = '';
       panel.style.right = '';
       panel.style.bottom = '';
+      panel.style.removeProperty('--panel-h');
     }
+    const floatBtn = panel.querySelector('[data-act="float"]');
+    if (floatBtn) floatBtn.classList.toggle('active', !!ui.panelPos);
+  }
+
+  function updateDomainBadge() {
+    if (!panel) return;
+    const btn = panel.querySelector('[data-act="domain"]');
+    if (!btn) return;
+    const hostKey = (location.hostname || '').toLowerCase();
+    const mode = (ui.domainRules && ui.domainRules[hostKey]) || 'auto';
+    btn.setAttribute('data-domain-mode', mode);
+    btn.textContent = mode === 'manual' ? 'Вручную' : (mode === 'never' ? 'Выкл' : 'Авто');
+    btn.title = `Режим авто-анализа для ${hostKey}: ${btn.textContent} (нажмите, чтобы переключить)`;
+  }
+
+  function toggleFloatMode() {
+    if (ui.panelPos) {
+      ui.panelPos = null;
+      applyPanelPos();
+      persistUi({ panelPos: null });
+      toast('Панель прикреплена к краю');
+    } else {
+      const rect = panel.getBoundingClientRect();
+      ui.panelPos = { x: Math.round(rect.left || Math.max(12, innerWidth - (ui.width || 760) - 12)), y: Math.round(rect.top || 12) };
+      ui.panelHeight = ui.panelHeight || Math.round(Math.max(280, Math.min(innerHeight - 24, rect.height || innerHeight - 24)));
+      applyPanelPos();
+      persistUi({ panelPos: ui.panelPos, panelHeight: ui.panelHeight });
+      toast('Плавающий режим: потяните за заголовок или нижний край');
+    }
+  }
+
+  async function cycleDomainRule() {
+    const hostKey = (location.hostname || '').toLowerCase();
+    if (!hostKey) return;
+    const cur = (ui.domainRules && ui.domainRules[hostKey]) || 'auto';
+    const next = cur === 'auto' ? 'manual' : (cur === 'manual' ? 'never' : 'auto');
+    ui.domainRules = { ...(ui.domainRules || {}) };
+    if (next === 'auto') delete ui.domainRules[hostKey];
+    else ui.domainRules[hostKey] = next;
+    updateDomainBadge();
+    try {
+      await chrome.runtime.sendMessage({ type: 'setDomainRule', host: hostKey, mode: next });
+      toast(next === 'auto' ? `Авто-сводка включена для ${hostKey}` : (next === 'manual' ? `Только вручную (o) на ${hostKey}` : `Авто-анализ отключён на ${hostKey}`), 2200);
+    } catch { /* ignore */ }
   }
 
   function applyPillPos() {
@@ -864,6 +1015,7 @@
     wrap.classList.remove('t-auto', 't-dark', 't-light');
     wrap.classList.add(`t-${theme}`);
     wrap.classList.toggle('left', ui.dock === 'left');
+    updateDomainBadge();
     if (!dragging) {
       applyPanelPos();
       applyPillPos();
@@ -887,19 +1039,31 @@
   }
 
   function wireResize() {
+    const gripB = panel.querySelector('.grip-b');
+    const gripSE = panel.querySelector('.grip-se');
     let startRight = 0;
+    let resizeMode = 'w';
+    let activeGrip = grip;
+
     const move = (e) => {
-      if (ui.panelPos) {
-        if (ui.dock === 'left') {
-          setWidth(e.clientX - ui.panelPos.x);
+      if (resizeMode === 'w' || resizeMode === 'wh') {
+        if (ui.panelPos) {
+          if (ui.dock === 'left') {
+            setWidth(e.clientX - ui.panelPos.x);
+          } else {
+            const nextW = Math.round(Math.min(WIDTH_MAX, Math.max(WIDTH_MIN, startRight - e.clientX)));
+            setWidth(nextW);
+            ui.panelPos = { x: Math.max(8, startRight - nextW), y: ui.panelPos.y };
+            applyPanelPos();
+          }
         } else {
-          const nextW = Math.round(Math.min(WIDTH_MAX, Math.max(WIDTH_MIN, startRight - e.clientX)));
-          setWidth(nextW);
-          ui.panelPos = { x: Math.max(8, startRight - nextW), y: ui.panelPos.y };
-          applyPanelPos();
+          setWidth(ui.dock === 'left' ? e.clientX - 12 : innerWidth - 12 - e.clientX);
         }
-      } else {
-        setWidth(ui.dock === 'left' ? e.clientX - 12 : innerWidth - 12 - e.clientX);
+      }
+      if ((resizeMode === 'h' || resizeMode === 'wh') && ui.panelPos) {
+        const nextH = Math.round(Math.max(220, Math.min(innerHeight - ui.panelPos.y - 8, e.clientY - ui.panelPos.y)));
+        ui.panelHeight = nextH;
+        applyPanelPos();
       }
     };
     const up = () => {
@@ -907,23 +1071,32 @@
       wrap.classList.remove('resizing');
       shield.classList.remove('on');
       shield.style.cursor = '';
-      grip.classList.remove('drag');
+      activeGrip?.classList.remove('drag');
       window.removeEventListener('mousemove', move, true);
       window.removeEventListener('mouseup', up, true);
-      persistUi(ui.panelPos ? { width: ui.width, panelPos: ui.panelPos } : { width: ui.width });
+      const patch = { width: ui.width };
+      if (ui.panelPos) patch.panelPos = ui.panelPos;
+      if (ui.panelHeight && (resizeMode === 'h' || resizeMode === 'wh')) patch.panelHeight = ui.panelHeight;
+      persistUi(patch);
     };
-    grip.addEventListener('mousedown', (e) => {
+    const startResize = (mode, gripEl, cursor) => (e) => {
       if (e.button !== 0) return;
       e.preventDefault();
+      resizeMode = mode;
+      activeGrip = gripEl;
       dragging = true;
       startRight = panel.getBoundingClientRect().right;
       wrap.classList.add('resizing');
       shield.classList.add('on');
-      shield.style.cursor = 'ew-resize';
-      grip.classList.add('drag');
+      shield.style.cursor = cursor;
+      gripEl.classList.add('drag');
       window.addEventListener('mousemove', move, true);
       window.addEventListener('mouseup', up, true);
-    });
+    };
+    grip.addEventListener('mousedown', startResize('w', grip, 'ew-resize'));
+    gripB?.addEventListener('mousedown', startResize('h', gripB, 'ns-resize'));
+    gripSE?.addEventListener('mousedown', startResize('wh', gripSE, ui.dock === 'left' ? 'nwse-resize' : 'nesw-resize'));
+
     let saveTimer = 0;
     grip.addEventListener('keydown', (e) => {
       if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
@@ -1035,12 +1208,19 @@
     applyPillPos();
   }, { passive: true });
 
+  function autoGrowAsk() {
+    if (!askInput) return;
+    askInput.style.height = 'auto';
+    askInput.style.height = `${Math.min(110, Math.max(34, askInput.scrollHeight))}px`;
+  }
+
   function wireAsk() {
+    askInput.addEventListener('input', autoGrowAsk);
     askInput.addEventListener('keydown', (e) => {
       e.stopPropagation();
       if (e.isComposing) return;
-      if (e.key === 'Enter') { e.preventDefault(); askFollowUp(askInput.value); }
-      else if (e.key === 'Escape') { e.preventDefault(); askInput.value = ''; askInput.blur(); }
+      if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); askFollowUp(askInput.value); }
+      else if (e.key === 'Escape') { e.preventDefault(); askInput.value = ''; autoGrowAsk(); askInput.blur(); }
     });
     for (const t of ['keyup', 'keypress']) askInput.addEventListener(t, (e) => e.stopPropagation());
   }
@@ -1072,10 +1252,10 @@
     pill.classList.toggle('sel', hasSel);
     pill.title = pill.classList.contains('ready')
       ? 'Готова сводка страницы — нажмите, чтобы открыть'
-      : (subpageLoadingText || 'Rox Lens: нажмите /, чтобы открыть');
+      : (streamProgressText || subpageLoadingText || 'Rox Lens: нажмите /, чтобы открыть');
     setHTML(pill, hasSel
       ? `${pillLogo()}q TL;DR · w внедрить · d вглубь · b части · m карта · s сохранить`
-      : `${pillLogo()}${subpageLoadingText || 'Rox Lens · / открыть'}`);
+      : `${pillLogo()}${streamProgressText || subpageLoadingText || 'Rox Lens · / открыть'}`);
   }
 
   function setPinnedCard(card) {
@@ -1092,7 +1272,7 @@
     if (pinnedCard) {
       const label = MODES[pinnedCard.mode]?.label || pinnedCard.mode;
       askInput.title = `Отвечаю по карточке: ${label}`;
-      askInput.placeholder = `Вопрос по карточке «${label}»… (Enter)`;
+      askInput.placeholder = `Вопрос по карточке «${label}»… (Enter — отправить)`;
       if (askPinBar) {
         askPinBar.querySelector('.ask-pin-label').textContent = `Фильтр: «${label}»`;
         askPinBar.classList.add('on');
@@ -1102,7 +1282,7 @@
       askInput.title = subCount
         ? `Отвечаю по всей странице и ${subCount} подстраницам`
         : 'Отвечаю по всей странице и сводке';
-      askInput.placeholder = 'Спросить по всей странице и разделам… (Enter)';
+      askInput.placeholder = 'Спросить по всей странице и разделам… (Enter — отправить, Shift+Enter — новая строка)';
       askPinBar?.classList.remove('on');
     }
   }
@@ -1229,6 +1409,32 @@
     return card;
   }
 
+  function setObsidianBadge(card, obsRes) {
+    if (!card?.status || !obsRes) return;
+    card.status.querySelector('.obs-badge')?.remove();
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = `obs-badge${obsRes.ok ? '' : ' err'}`;
+    if (obsRes.ok) {
+      btn.textContent = obsRes.skippedDuplicate ? 'Obsidian ✓ (актуально)' : 'Obsidian ✓';
+      btn.title = obsRes.relPath ? `Файл: ${obsRes.relPath}` : 'Сохранено в Obsidian';
+      if (obsRes.downloadId != null) {
+        btn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          try { chrome.runtime.sendMessage({ type: 'revealDownload', downloadId: obsRes.downloadId }).catch(() => {}); } catch { /* ignore */ }
+        });
+      }
+    } else {
+      btn.textContent = 'Obsidian ⚠️ повторить';
+      btn.title = obsRes.error || 'Ошибка сохранения в Obsidian';
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        saveCardToObsidian(card);
+      });
+    }
+    card.status.appendChild(btn);
+  }
+
   async function saveCardToObsidian(card) {
     const t = cardText(card);
     if (!t) return toast('Пока нечего сохранять');
@@ -1246,6 +1452,7 @@
         rawPageMd: currentPageBundle?.mainPage?.markdown || '',
         fullAnalysisMd: t
       });
+      setObsidianBadge(card, res);
       if (res?.ok) toast(`Сохранено в Obsidian (${res.relPath})`, 2400);
       else toast(`Obsidian: ${res?.error || 'ошибка'}`, 3200);
     } catch { toast(RELOAD_HINT); }
@@ -1269,6 +1476,16 @@
       saveCardToObsidian(card);
     } else if (act === 'pin-ask') {
       setPinnedCard(pinnedCard === card ? null : card);
+    } else if (act === 'stop') {
+      card.port?.disconnect();
+      card.port = null;
+      card.done = true;
+      if (card.mode === 'page') { streamProgressText = ''; updatePill(); }
+      card.el.classList.add('is-done');
+      card.body.classList.remove('cursor');
+      card.el.querySelector('.bar')?.remove();
+      card.body.querySelectorAll('.skel').forEach((s) => s.remove());
+      card.status.textContent = card.text ? 'остановлено' : 'отменено';
     } else if (act === 'again') {
       const r = card.req;
       if (!r) return;
@@ -1351,14 +1568,17 @@
       const cardsHtml = streamGlossary.map((g) => {
         const pipe = S.formatTipPipe ? S.formatTipPipe(g) : (g.what || '');
         const kindLabel = g.kind === 'abbr' ? 'АББР' : 'ТЕРМИН';
-        return `<div class="gloss-card">
+        return `<div class="gloss-card" data-gloss-term="${esc(String(g.term || '').toLowerCase())}">
           <div class="gc-term"><span class="term" tabindex="0" data-tip="${esc(pipe)}">${esc(g.term)}</span><span class="gc-kind">${kindLabel}</span></div>
           ${g.what ? `<div class="gc-row"><b>Что это:</b> ${esc(g.what)}</div>` : ''}
           ${g.whyNeed ? `<div class="gc-row"><b>Нахрена:</b> ${esc(g.whyNeed)}</div>` : ''}
           ${g.whyImportant ? `<div class="gc-row"><b>Почему важно:</b> ${esc(g.whyImportant)}</div>` : ''}
         </div>`;
       }).join('');
-      blocks.push(`<div class="gloss"><h5>Термины и инженерный разбор</h5>${cardsHtml}</div>`);
+      const filterInput = streamGlossary.length >= 2
+        ? '<input type="search" class="gloss-filter" placeholder="Фильтр терминов…" aria-label="Фильтр терминов глоссария">'
+        : '';
+      blocks.push(`<div class="gloss"><h5>Термины и инженерный разбор</h5>${filterInput}${cardsHtml}</div>`);
     }
     if (inlineGlossary && inlineGlossary.size) {
       const existing = new Set(streamGlossary.map((g) => g.term.toLowerCase()));
@@ -1392,7 +1612,7 @@
       acceptNode: (n) => {
         const p = n.parentElement;
         if (!p || !n.nodeValue?.trim()) return NodeFilter.FILTER_REJECT;
-        if (p.closest('code,pre,a,kbd,button,summary,.term,.abbr,.ent,mark,.rx-entities-urls-spoiler')) return NodeFilter.FILTER_REJECT;
+        if (p.closest('code,pre,a,kbd,button,summary,.term,.abbr,.ent,.rx-entities-urls-spoiler,.rx-sec-nav')) return NodeFilter.FILTER_REJECT;
         return NodeFilter.FILTER_ACCEPT;
       }
     });
@@ -1402,13 +1622,13 @@
 
     for (const tn of textNodes) {
       const val = tn.nodeValue;
-      // Find earliest non-overlapping matches
+      // Find earliest non-overlapping matches (including inside mark.key; hyphen boundary protects slugs)
       const matches = [];
       for (const item of sorted) {
         const isShortUpper = item.term.length <= 5 && /^[A-ZА-ЯЁ0-9_-]+$/.test(item.term);
         const flags = isShortUpper ? 'g' : 'gi';
         const pat = S.escapeRegex ? S.escapeRegex(item.term) : item.term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-        const re = new RegExp(`(?<![\\p{L}\\p{N}_])${pat}(?![\\p{L}\\p{N}_])`, flags + 'u');
+        const re = new RegExp(`(?<![\\p{L}\\p{N}_-])${pat}(?![\\p{L}\\p{N}_-])`, flags + 'u');
         let m;
         while ((m = re.exec(val))) {
           const start = m.index;
@@ -1438,6 +1658,19 @@
     }
   }
 
+  function wireGlossaryFilter(sideEl) {
+    const flt = sideEl?.querySelector('.gloss-filter');
+    if (!flt) return;
+    flt.addEventListener('keydown', (ev) => ev.stopPropagation());
+    flt.addEventListener('input', () => {
+      const q = flt.value.trim().toLowerCase();
+      for (const cNode of sideEl.querySelectorAll('.gloss-card')) {
+        const hay = `${cNode.dataset.glossTerm || ''} ${cNode.textContent || ''}`.toLowerCase();
+        cNode.style.display = !q || hay.includes(q) ? '' : 'none';
+      }
+    });
+  }
+
   function enhanceSectionActions(secEl, card) {
     if (!secEl) return;
     // Zettelkasten 1-click Obsidian save buttons
@@ -1462,19 +1695,6 @@
         });
         li.appendChild(btn);
       }
-    }
-    // 1-click Copy buttons on <pre> blocks (Agent Rules, Twitter/X, Telegram drafts)
-    for (const pre of secEl.querySelectorAll('pre')) {
-      if (pre.nextElementSibling?.classList?.contains('rx-copy-block-btn')) continue;
-      const btn = document.createElement('button');
-      btn.type = 'button';
-      btn.className = 'rx-inline-btn rx-copy-block-btn';
-      btn.textContent = 'Копировать блок';
-      btn.addEventListener('click', () => {
-        const code = pre.querySelector('code')?.textContent || pre.textContent || '';
-        navigator.clipboard.writeText(code).then(() => toast('Скопировано'), () => toast('Копирование заблокировано'));
-      });
-      pre.insertAdjacentElement('afterend', btn);
     }
   }
 
@@ -1564,6 +1784,7 @@
     let card;
     if (reuse) {
       card = reuse;
+      card.el.classList.remove('is-done');
       card.el.querySelectorAll('.err').forEach((n) => n.remove());
       card.status.textContent = 'думаю…';
       card.body.classList.add('cursor');
@@ -1615,6 +1836,10 @@
       card.status.textContent = segs.length
         ? `${titles.length} пот.: ${segs.join(' · ')}`
         : `${titles.length} пот. старт…`;
+      if (mode === 'page' && !visible) {
+        streamProgressText = `Сводка ${doneN}/${titles.length} ✓…`;
+        updatePill();
+      }
     };
 
     const compose = () => titles.map((t, i) => {
@@ -1627,11 +1852,18 @@
       return !!(s && !s.isCollapsed && s.rangeCount && card.el.contains(s.getRangeAt(0).commonAncestorContainer));
     };
 
+    const PAGE_NAV_LABELS = ['Главное', 'Q&A', 'Внедрить', 'Инсайты'];
     const ensureScaffold = () => {
       if (scaffoldReady) return;
       if (mode === 'page' && titles.length) {
+        const navPills = [0, 1, 2, 3].map((i) => `<button type="button" class="rx-sec-pill" data-nav-sec="${i}">${PAGE_NAV_LABELS[i] || `Раздел ${i + 1}`}</button>`).join('');
         const leftSecs = [0, 1, 2, 3].map((i) => `<section class="rx-sec" data-sec="${i}"></section>`).join('');
-        setHTML(card.body, `<div class="cols"><div class="col main">${leftSecs}</div><aside class="col side" aria-label="Термины и заметки"></aside></div>`);
+        setHTML(card.body, `<nav class="rx-sec-nav" aria-label="Разделы">${navPills}</nav><div class="cols"><div class="col main">${leftSecs}</div><aside class="col side" aria-label="Термины и заметки"></aside></div>`);
+        card.body.querySelector('.rx-sec-nav')?.addEventListener('click', (ev) => {
+          const b = ev.target.closest('[data-nav-sec]');
+          if (!b) return;
+          card.body.querySelector(`.rx-sec[data-sec="${b.dataset.navSec}"]`)?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        });
         refreshCardSpoiler(card);
       } else {
         const secs = titles.length
@@ -1729,7 +1961,14 @@
           const placeholder = !sideContent && !complete
             ? '<div class="gloss"><h5>Термины и инженерный разбор</h5><span class="skel"></span><span class="skel" style="--sw:75%"></span></div>'
             : '';
-          setHTML(sideEl, sideContent || placeholder);
+          const prevFilter = sideEl.querySelector('.gloss-filter')?.value || '';
+          const sideFocused = sideEl.contains(root.activeElement);
+          if (!sideFocused || !prevFilter) {
+            setHTML(sideEl, sideContent || placeholder);
+            const flt = sideEl.querySelector('.gloss-filter');
+            if (flt && prevFilter) flt.value = prevFilter;
+            wireGlossaryFilter(sideEl);
+          }
         }
         if (complete && !sideContent && colsEl) {
           colsEl.classList.add('solo');
@@ -1822,6 +2061,16 @@
         if (mode === 'ask') {
           tabChatHistory.push({ role: 'user', text: selection });
           tabChatHistory.push({ role: 'assistant', text: card.text });
+          if (ui.obsidianEnabled !== false && tabChatHistory.length >= 2) {
+            try {
+              chrome.runtime.sendMessage({
+                type: 'appendChatToObsidian',
+                url: location.href,
+                title: document.title,
+                qaPairs: [{ question: selection, answer: card.text }]
+              }).catch(() => {});
+            } catch { /* ignore */ }
+          }
         }
 
         const failed = (m.errors || []).map((e, i) => (e ? i : -1)).filter((i) => i >= 0);
@@ -1841,6 +2090,8 @@
         card.el.querySelector('.bar')?.remove();
         card.status.textContent = m.cached ? 'из кэша' : `${((performance.now() - t0) / 1000).toFixed(1)}s`;
         card.done = true;
+        card.el.classList.add('is-done');
+        if (mode === 'page') streamProgressText = '';
         if (mode === 'page' && ui.obsidianEnabled !== false && !subsetIdx?.length) {
           setTimeout(() => { if (card.port === port) { port.disconnect(); card.port = null; } }, 4000);
         } else {
@@ -1849,13 +2100,12 @@
         if (!opts.auto) slackFeedback('card');
         else if (!visible) { pill.classList.add('ready'); updatePill(); }
       } else if (m.type === 'obsidianSaved') {
-        if (m.ok) {
-          const st = card.status.textContent;
-          if (!st.includes('Obsidian')) card.status.textContent = `${st} · Obsidian ✓`;
-        }
+        setObsidianBadge(card, m);
         if (card.port === port) { port.disconnect(); card.port = null; }
       } else if (m.type === 'error') {
+        if (mode === 'page') { streamProgressText = ''; updatePill(); }
         card.body.classList.remove('cursor');
+        card.el.classList.add('is-done');
         card.status.textContent = 'ошибка';
         setHTML(card.body, `<p class="err">${esc(m.message)}</p>`);
         if (opts.auto && !visible) { pill.classList.add('ready'); pill.title = 'Не удалось подготовить сводку'; }
@@ -1885,6 +2135,7 @@
     const q = raw.trim();
     if (!q) return;
     askInput.value = '';
+    autoGrowAsk();
     const bundle = currentPageBundle || { mainPage: { url: location.href, title: document.title, markdown: pageText() }, subpages: [], urls: [], entities: [] };
     run('ask', q.slice(0, 4000), bundle.mainPage.markdown, pinnedCard?.highlightId || null, {
       card: pinnedCard ? cardText(pinnedCard) : '',
@@ -2054,20 +2305,101 @@
   const SEARCH_HOSTS = /(^|\.)(google|bing|duckduckgo|yandex|search\.yahoo|ya)\./i;
   let autoDoneFor = '';
   let visHooked = false;
+
+  async function shaShort(t) {
+    const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(String(t || '')));
+    return [...new Uint8Array(buf)].slice(0, 12).map((b) => b.toString(16).padStart(2, '0')).join('');
+  }
+
+  function matchesExtraSkip(hostname, rawList) {
+    if (!rawList) return false;
+    const h = String(hostname || '').toLowerCase();
+    const parts = String(rawList).split(/[\s,;]+/).map((s) => s.trim().toLowerCase()).filter(Boolean);
+    for (const pat of parts) {
+      const clean = pat.replace(/^\*\./, '');
+      if (!clean) continue;
+      if (h === clean || h.endsWith(`.${clean}`)) return true;
+    }
+    return false;
+  }
+
   function eligibleForSummary() {
-    if (SKIP_HOSTS.test(location.hostname)) return false;
-    if (/[?&](q|query|search|text)=/.test(location.search) && SEARCH_HOSTS.test(location.hostname)) return false;
+    const hostKey = (location.hostname || '').toLowerCase();
+    const rule = ui.domainRules?.[hostKey];
+    if (rule === 'never' || rule === 'manual') return false;
+    if (SKIP_HOSTS.test(hostKey) || matchesExtraSkip(hostKey, ui.skipHostsExtra)) return false;
+    if (/[?&](q|query|search|text)=/.test(location.search) && SEARCH_HOSTS.test(hostKey)) return false;
     if (document.querySelector('input[type=password]')) return false;
     const len = currentPageBundle?.mainPage?.markdown?.length || pageText().length;
     return len >= 1500;
   }
 
+  function hydrateFromSavedSummary(saved, bundle) {
+    ensureUI();
+    if (visible) show(true, false);
+    const titles = (S.MODES?.page?.sections || []).map(([t]) => t);
+    const parts = titles.map((_, i) => saved.sections?.[i] || '');
+    const card = makeCard('page', document.title || location.href, null, null);
+    card.titles = titles;
+    card.parts = parts;
+    card.finished = titles.map((_, i) => !!parts[i]);
+    card.glossary = Array.isArray(saved.glossary) ? saved.glossary : [];
+    card.entities = Array.isArray(saved.entities) && saved.entities.length ? saved.entities : (bundle.entities || []);
+    card.text = titles.map((t, i) => (parts[i] ? `## ${t}\n${parts[i]}` : '')).filter(Boolean).join('\n\n');
+    card.req = { mode: 'page', selection: bundle.mainPage.markdown, context: '', highlightId: null, bundle, auto: true };
+
+    const glossary = new Map();
+    const notes = [];
+    const seenNotes = new Set();
+    const take = (src, group) => {
+      const sp = splitNotes(src);
+      for (const n of sp.notes) {
+        const key = n.replace(/\s+/g, ' ').trim();
+        if (key && !seenNotes.has(key)) { seenNotes.add(key); notes.push({ text: n, group: group || '' }); }
+      }
+      return sp.main;
+    };
+    const navPills = [0, 1, 2, 3].map((i) => `<button type="button" class="rx-sec-pill" data-nav-sec="${i}">${['Главное', 'Q&A', 'Внедрить', 'Инсайты'][i]}</button>`).join('');
+    const leftHtml = [0, 1, 2, 3].map((i) => {
+      const cleaned = parts[i] ? take(parts[i], titles[i]) : '';
+      return `<section class="rx-sec" data-sec="${i}"><div class="rx-sec-head"><h4>${esc(titles[i])}</h4><span class="rx-sec-badge">✓</span></div>${cleaned ? md(cleaned, glossary) : ''}</section>`;
+    }).join('');
+    const sideContent = notesHtml(notes, glossary) + glossaryHtml(glossary, card.glossary);
+    setHTML(card.body, `<nav class="rx-sec-nav" aria-label="Разделы">${navPills}</nav><div class="cols${sideContent ? '' : ' solo'}"><div class="col main">${leftHtml}</div>${sideContent ? `<aside class="col side" aria-label="Термины и заметки">${sideContent}</aside>` : ''}</div>`);
+    wireGlossaryFilter(card.body.querySelector('.col.side'));
+    card.body.querySelector('.rx-sec-nav')?.addEventListener('click', (ev) => {
+      const b = ev.target.closest('[data-nav-sec]');
+      if (!b) return;
+      card.body.querySelector(`.rx-sec[data-sec="${b.dataset.navSec}"]`)?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    });
+    for (const i of [2, 3]) enhanceSectionActions(card.body.querySelector(`.rx-sec[data-sec="${i}"]`), card);
+    if (card.glossary.length || glossary.size) applyAutoLinker(card.body.querySelector('.col.main'), card.glossary, glossary);
+    refreshCardSpoiler(card);
+    card.body.classList.remove('cursor');
+    card.el.querySelector('.bar')?.remove();
+    card.el.classList.add('is-done');
+    card.done = true;
+    card.status.textContent = 'из базы';
+    latestPageSummaryText = card.text;
+    if (!visible) { pill.classList.add('ready'); updatePill(); }
+  }
+
   async function initPageFlow({ waitStable = true } = {}) {
     if (waitStable) await waitForDomStable(250, 1000);
-    const bundle = await ensureBundleReady(1200);
+    const bundle = await ensureBundleReady(900);
     if (ui.autoSummary && autoDoneFor !== location.href && eligibleForSummary()) {
       if (document.visibilityState === 'visible') {
         autoDoneFor = location.href;
+        try {
+          const [savedRes, curHash] = await Promise.all([
+            chrome.runtime.sendMessage({ type: 'getPageSummary', url: location.href }).catch(() => null),
+            shaShort(bundle?.mainPage?.markdown || '')
+          ]);
+          if (savedRes?.summary && savedRes.summary.contentHash === curHash && savedRes.summary.sections?.some(Boolean)) {
+            hydrateFromSavedSummary(savedRes.summary, bundle);
+            return;
+          }
+        } catch { /* fallback to fresh LLM run */ }
         run('page', bundle.mainPage.markdown, '', null, { auto: true, bundle });
       } else if (!visHooked) {
         visHooked = true;
@@ -2185,6 +2517,8 @@
     bundleCrawlUrl = '';
     bundleCrawledUrl = '';
     subpageLoadingText = '';
+    streamProgressText = '';
+    updatePill();
     tabChatHistory = [];
     latestPageSummaryText = '';
     pageHL?.clear();

@@ -68,6 +68,14 @@ function formatChatHistory(history = []) {
     .join('\n\n');
 }
 
+function pickModel(s, req, sectionIndex) {
+  const fast = String(s.fastModel || '').trim();
+  if (!fast) return s.model;
+  if (req?.speculative || (req?.mode === 'quick' && req?.prefetch)) return fast;
+  if (req?.mode === 'page' && (sectionIndex === 1 || sectionIndex === 3 || sectionIndex === 4)) return fast;
+  return s.model;
+}
+
 function buildMessages(s, req, sectionIndex) {
   const mode = MODES[req.mode];
   const [title, task] = mode.sections[sectionIndex];
@@ -126,6 +134,16 @@ function buildMessages(s, req, sectionIndex) {
     parts.push(`<selected_text>\n${String(req.selection || '').slice(0, max)}\n</selected_text>`);
   }
 
+  // Shared 3-message structure for multi-section modes keeps system + document prefix
+  // byte-identical across parallel threads so providers can reuse KV prompt cache.
+  if (mode.sections.length > 1) {
+    return [
+      { role: 'system', content: `${FORMATTING_GUIDE}\n${lang}\n\nРаботай строго с опорой на <page_bundle>/<selected_text> ниже; далее отдельным сообщением указана твоя секция и контракт вывода.` },
+      { role: 'user', content: parts.join('\n\n') },
+      { role: 'user', content: `${scope}\n\n${task}` }
+    ];
+  }
+
   return [
     { role: 'system', content: `${FORMATTING_GUIDE}\n${lang}\n\n${scope}\n\n${task}` },
     { role: 'user', content: parts.join('\n\n') }
@@ -164,16 +182,113 @@ function isLocalBaseUrl(rawUrl) {
   }
 }
 
+const SSE_CHUNK_IDLE_MS = 45000;
+
+async function readWithIdleTimeout(reader, signal, timeoutMs = SSE_CHUNK_IDLE_MS) {
+  let timer = null;
+  try {
+    return await Promise.race([
+      reader.read(),
+      new Promise((_, reject) => {
+        timer = setTimeout(() => {
+          reader.cancel().catch(() => {});
+          reject(new Error(`SSE stream stalled (${Math.round(timeoutMs / 1000)}s without chunks)`));
+        }, timeoutMs);
+        signal?.addEventListener('abort', () => {
+          if (timer) clearTimeout(timer);
+        }, { once: true });
+      })
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+const llmScheduler = (() => {
+  const queue = [];
+  let active = 0;
+  let globalLimit = DEFAULTS.maxParallelStreams || 6;
+  let penaltyUntil = 0;
+  let cooldownUntil = 0;
+  let cooldownTimer = null;
+
+  const effectiveLimit = () => {
+    const base = Math.max(1, Math.min(8, globalLimit));
+    return Date.now() < penaltyUntil ? Math.max(1, base - 1) : base;
+  };
+
+  const pump = () => {
+    if (cooldownTimer) { clearTimeout(cooldownTimer); cooldownTimer = null; }
+    const now = Date.now();
+    if (now < cooldownUntil && queue.length) {
+      cooldownTimer = setTimeout(() => { cooldownTimer = null; pump(); }, Math.max(50, cooldownUntil - now));
+      return;
+    }
+    // Drop already-aborted tasks immediately without counting against concurrency.
+    for (let k = queue.length - 1; k >= 0; k--) {
+      if (queue[k].signal?.aborted) {
+        const [dead] = queue.splice(k, 1);
+        dead.reject(new DOMException('Aborted', 'AbortError'));
+      }
+    }
+    queue.sort((a, b) => (a.priority - b.priority) || (a.seq - b.seq));
+    while (active < effectiveLimit() && queue.length) {
+      const task = queue.shift();
+      if (task.signal?.aborted) {
+        task.reject(new DOMException('Aborted', 'AbortError'));
+        continue;
+      }
+      active++;
+      Promise.resolve()
+        .then(() => task.fn())
+        .then(task.resolve, task.reject)
+        .finally(() => {
+          active = Math.max(0, active - 1);
+          pump();
+        });
+    }
+  };
+
+  let seqCounter = 0;
+  return {
+    schedule(fn, { priority = 1, maxConc = 6, signal } = {}) {
+      if (signal?.aborted) return Promise.reject(new DOMException('Aborted', 'AbortError'));
+      if (Number.isFinite(Number(maxConc))) globalLimit = Math.max(1, Math.min(8, Number(maxConc)));
+      return new Promise((resolve, reject) => {
+        const entry = { fn, priority, seq: ++seqCounter, signal, resolve, reject };
+        if (signal) {
+          signal.addEventListener('abort', () => {
+            const idx = queue.indexOf(entry);
+            if (idx >= 0) {
+              queue.splice(idx, 1);
+              reject(new DOMException('Aborted', 'AbortError'));
+            }
+          }, { once: true });
+        }
+        queue.push(entry);
+        pump();
+      });
+    },
+    noteRateLimit(waitSec = 2) {
+      const ms = Math.min(10000, Math.max(500, Number(waitSec) * 1000 || 2000));
+      cooldownUntil = Math.max(cooldownUntil, Date.now() + Math.min(2500, ms));
+      penaltyUntil = Math.max(penaltyUntil, Date.now() + 30000);
+    },
+    stats() { return { active, queued: queue.length, effectiveLimit: effectiveLimit() }; }
+  };
+})();
+
 async function streamChat(s, messages, onDelta, signal, attempt = 0, meta = {}, onThink = null) {
   if (!s.apiKey && !isLocalBaseUrl(s.baseUrl)) {
     throw new Error('No API key. Open Rox Lens options (press , in the overlay).');
   }
+  const modelName = meta.model || s.model;
   const res = await fetch(`${s.baseUrl.replace(/\/+$/, '')}/chat/completions`, {
     method: 'POST',
     signal,
     headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${s.apiKey}` },
     body: JSON.stringify({
-      model: s.model,
+      model: modelName,
       messages,
       temperature: Number(s.temperature),
       stream: true,
@@ -182,6 +297,7 @@ async function streamChat(s, messages, onDelta, signal, attempt = 0, meta = {}, 
   });
   if (res.status === 429 && attempt < 2) {
     const wait = Math.min(10, Number(res.headers.get('Retry-After')) || 2);
+    llmScheduler.noteRateLimit(wait);
     await sleep(wait * 1000, signal);
     return streamChat(s, messages, onDelta, signal, attempt + 1, meta, onThink);
   }
@@ -218,7 +334,7 @@ async function streamChat(s, messages, onDelta, signal, attempt = 0, meta = {}, 
     if (c?.finish_reason) meta.complete = c.finish_reason === 'stop';
   };
   for (;;) {
-    const { done, value } = await reader.read();
+    const { done, value } = await readWithIdleTimeout(reader, signal);
     if (done) break;
     buf += dec.decode(value, { stream: true });
     let i;
@@ -243,7 +359,7 @@ const sha = async (t) => [...new Uint8Array(await crypto.subtle.digest('SHA-256'
 
 async function cacheKey(s, req) {
   const subCount = req.bundle?.subpages?.length || 0;
-  let src = `v5|${s.model}|${s.language}|${s.temperature}|${s.maxSectionTokens}|${s.maxContextChars}|${s.baseUrl}|${req.mode}|${(req.mode === 'adopt' || req.mode === 'page') ? s.profile : ''}|${req.selection}`;
+  let src = `v6|${s.model}|${s.fastModel || ''}|${s.language}|${s.temperature}|${s.maxSectionTokens}|${s.maxContextChars}|${s.baseUrl}|${req.mode}|${(req.mode === 'adopt' || req.mode === 'page') ? s.profile : ''}|${req.selection}`;
   if (req.mode !== 'ask') src += `|${await sha(`${req.selection}\n${req.context || ''}\n${subCount}`)}`;
   if (req.mode === 'page') src += `|${req.page?.url || ''}|sub:${subCount}`;
   if (req.mode === 'ask') {
@@ -265,6 +381,7 @@ function startJob(s, req, key) {
   const allIndices = titles.map((_, i) => i);
   const subset = Array.isArray(req.subset) ? req.subset.filter((i) => Number.isInteger(i) && i >= 0 && i < titles.length) : allIndices;
   const maxConc = Math.max(1, Math.min(8, Number(s.maxParallelStreams) || DEFAULTS.maxParallelStreams || 6));
+  const priority = req.mode === 'ask' || req.fresh ? 0 : (req.speculative ? 2 : 1);
 
   const job = {
     titles,
@@ -282,7 +399,7 @@ function startJob(s, req, key) {
     ctrl: new AbortController(),
     wantComplete: req.fresh ? (subset.length ? [...subset] : [...allIndices]) : [...allIndices]
   };
-  const metas = titles.map(() => ({}));
+  const metas = titles.map((_, i) => ({ model: pickModel(s, req, i) }));
   const emit = (m) => { for (const l of job.listeners) l(m); };
   const last = titles.map(() => 0);
   const lastThink = titles.map(() => 0);
@@ -303,54 +420,47 @@ function startJob(s, req, key) {
       .finally(() => { if (jobs.get(key) === job) jobs.delete(key); });
   };
 
-  let running = 0;
-  const pendingQueue = [];
-  const pump = () => {
-    while (running < maxConc && pendingQueue.length) {
-      if (job.ctrl.signal.aborted) { pendingQueue.length = 0; return; }
-      const i = pendingQueue.shift();
-      running++;
-      streamChat(s, buildMessages(s, req, i), (raw) => {
-        const partial = cleanSection(raw, titles[i]);
-        job.partial[i] = partial;
-        const now = Date.now();
-        if (now - last[i] > 45) { last[i] = now; emit({ type: 'delta', section: i, text: partial }); }
-      }, job.ctrl.signal, 0, metas[i], (chars) => {
-        const now = Date.now();
-        if (now - lastThink[i] > 220) { lastThink[i] = now; emit({ type: 'thinking', section: i, chars }); }
+  const launchIndex = (i) => {
+    llmScheduler.schedule(() => streamChat(s, buildMessages(s, req, i), (raw) => {
+      const partial = cleanSection(raw, titles[i]);
+      job.partial[i] = partial;
+      const now = Date.now();
+      if (now - last[i] > 45) { last[i] = now; emit({ type: 'delta', section: i, text: partial }); }
+    }, job.ctrl.signal, 0, metas[i], (chars) => {
+      const now = Date.now();
+      if (now - lastThink[i] > 220) { lastThink[i] = now; emit({ type: 'thinking', section: i, chars }); }
+    }), { priority, maxConc, signal: job.ctrl.signal })
+      .then((raw) => {
+        const text = cleanSection(raw, titles[i]);
+        job.partial[i] = text;
+        job.finished[i] = true;
+        job.sections[i] = text;
+        emit({ type: 'section', section: i, text });
       })
-        .then((raw) => {
-          const text = cleanSection(raw, titles[i]);
-          job.partial[i] = text;
-          job.finished[i] = true;
-          job.sections[i] = text;
-          emit({ type: 'section', section: i, text });
-        })
-        .catch((e) => {
-          job.errors[i] = e?.message || String(e);
-        })
-        .finally(() => {
-          running--;
-          job.settled[i] = true;
-          pump();
-          checkDone();
-        });
-    }
+      .catch((e) => {
+        job.errors[i] = e?.message || String(e);
+      })
+      .finally(() => {
+        job.settled[i] = true;
+        checkDone();
+      });
   };
 
-  const startIndex = (i, deferPump = false) => {
+  const startIndex = (i) => {
     if (job.started[i] && !(job.settled[i] && job.errors[i])) return;
-    if (job.settled[i] && job.errors[i]) { job.settled[i] = false; job.errors[i] = ''; metas[i] = {}; }
+    if (job.settled[i] && job.errors[i]) {
+      job.settled[i] = false;
+      job.errors[i] = '';
+      metas[i] = { model: pickModel(s, req, i) };
+    }
     job.started[i] = true;
-    pendingQueue.push(i);
-    if (!deferPump) pump();
+    launchIndex(i);
   };
 
   job.ensure = (indices) => {
     for (const i of indices) {
-      if (Number.isInteger(i) && i >= 0 && i < titles.length) startIndex(i, true);
+      if (Number.isInteger(i) && i >= 0 && i < titles.length) startIndex(i);
     }
-    pump();
   };
 
   job.ensure(subset.length ? subset : allIndices);
@@ -360,11 +470,12 @@ function startJob(s, req, key) {
 
 async function prefetch(req) {
   const s = await getSettings();
-  if (!s.prefetch || !s.apiKey || req.mode !== 'quick') return;
-  const key = await cacheKey(s, req);
+  if (!s.prefetch || (!s.apiKey && !isLocalBaseUrl(s.baseUrl)) || req.mode !== 'quick') return;
+  const prefReq = { ...req, subset: [0], speculative: true, prefetch: true };
+  const key = await cacheKey(s, prefReq);
   if (jobs.has(key) || (await chrome.storage.session.get(key))[key]) return;
   for (const j of [...jobs.values()]) if (j.speculative && j.owners === 0) abortJob(j);
-  startJob(s, { ...req, subset: [0] }, key).speculative = true;
+  startJob(s, prefReq, key).speculative = true;
 }
 
 function buildFullBundleMarkdown(req, sections, parsedG) {
@@ -417,11 +528,15 @@ chrome.runtime.onConnect.addListener((port) => {
   if (port.name !== 'lens-llm') return;
   let detach = () => {};
   let closed = false;
-  port.onDisconnect.addListener(() => { closed = true; detach(); });
+  let pingTimer = null;
+  const clearPing = () => { if (pingTimer) { clearInterval(pingTimer); pingTimer = null; } };
+  port.onDisconnect.addListener(() => { closed = true; clearPing(); detach(); });
   port.onMessage.addListener(async (req) => {
     if (req.type !== 'run' || !MODES[req.mode]) return;
     const send = (m) => { if (!closed) try { port.postMessage(m); } catch { /* port closed */ } };
     const titles = MODES[req.mode].sections.map(([t]) => t);
+    clearPing();
+    pingTimer = setInterval(() => send({ type: 'ping', at: Date.now() }), 15000);
     try {
       const s = await getSettings();
       const key = await cacheKey(s, req);
@@ -471,6 +586,19 @@ chrome.runtime.onConnect.addListener((port) => {
 
       // Full Audit Log in IndexedDB + optional local HTTP webhook (100% untruncated)
       const fullMarkdown = req.mode === 'page' ? buildFullBundleMarkdown(req, sections, parsedG) : '';
+      const contentHash = await sha(req.bundle?.mainPage?.markdown || req.selection || '');
+      if (req.mode === 'page' && req.page?.url) {
+        IDB.savePageSummary({
+          url: req.page.url,
+          title: req.page?.title || '',
+          contentHash,
+          sections,
+          glossary: parsedG.glossary,
+          entities: mergedEntities,
+          subpagesCount: req.bundle?.subpages?.length || 0,
+          savedAt: Date.now()
+        }).catch(() => {});
+      }
       const auditEntry = {
         id: crypto.randomUUID(),
         at: Date.now(),
@@ -497,7 +625,6 @@ chrome.runtime.onConnect.addListener((port) => {
 
       // Automatic Obsidian vault sync on page cards
       if (req.mode === 'page' && !isSubsetRetry && s.obsidianEnabled !== false) {
-        const contentHash = await sha(req.bundle?.mainPage?.markdown || req.selection || '');
         const tldrMatch = (sections[0] || '').split('\n').find((l) => l.trim() && !/^#/.test(l.trim())) || '';
         OBS.savePageToObsidian(s, {
           url: req.page?.url || '',
@@ -536,6 +663,8 @@ chrome.runtime.onConnect.addListener((port) => {
       }
     } catch (e) {
       if (e.name !== 'AbortError') send({ type: 'error', message: e.message });
+    } finally {
+      clearPing();
     }
   });
 });
@@ -987,7 +1116,19 @@ async function sendToTab(tab, msg) {
   }
 }
 
+function ensurePruneAlarm() {
+  chrome.alarms?.create?.('lens-prune', { periodInMinutes: 60 * 24 });
+}
+
+chrome.alarms?.onAlarm?.addListener((alarm) => {
+  if (alarm?.name !== 'lens-prune') return;
+  getSettings().then((s) => IDB.pruneOldData({ auditRetentionDays: s.auditRetentionDays })).catch(() => {});
+});
+
+chrome.runtime.onStartup?.addListener(() => ensurePruneAlarm());
+
 chrome.runtime.onInstalled.addListener(() => {
+  ensurePruneAlarm();
   chrome.contextMenus.removeAll(() => {
     chrome.contextMenus.create({ id: 'lens', title: 'Rox Lens', contexts: ['selection', 'page'] });
     for (const [id, m] of Object.entries(MODES)) {
@@ -1013,7 +1154,8 @@ chrome.commands.onCommand.addListener((name, tab) => {
 const fromExtensionPage = (sender) => (sender.url || '').startsWith(chrome.runtime.getURL(''));
 const PAGE_ALLOWED = new Set([
   'highlight', 'snippet', 'prefetch', 'openOptions', 'ui', 'setOpen', 'setUi', 'hlList',
-  'savePageBundle', 'subpageCacheGet', 'subpageCachePut', 'saveObsidianCard', 'saveAtomicNote', 'buildDailySummary'
+  'savePageBundle', 'subpageCacheGet', 'subpageCachePut', 'saveObsidianCard', 'saveAtomicNote', 'buildDailySummary',
+  'getPageSummary', 'appendChatToObsidian', 'revealDownload', 'setDomainRule'
 ]);
 const hlKey = (k) => (typeof k === 'string' && k.startsWith('hl:') ? k : null);
 
@@ -1026,8 +1168,11 @@ chrome.runtime.onMessage.addListener((msg, sender, reply) => {
       case 'ui': {
         const { overlayOpen = false } = await chrome.storage.local.get('overlayOpen');
         return reply({
-          opacity: s.opacity, width: s.width, mainPt: s.mainPt, sidePt: s.sidePt, theme: s.theme, dock: s.dock,
+          opacity: s.opacity, width: s.width, panelHeight: s.panelHeight ?? null,
+          mainPt: s.mainPt, sidePt: s.sidePt, theme: s.theme, dock: s.dock,
           panelPos: s.panelPos || null, pillPos: s.pillPos || null,
+          domainRules: s.domainRules || {}, skipHostsExtra: s.skipHostsExtra || '',
+          fastModel: s.fastModel || '', obsidianSkipUnchanged: !!s.obsidianSkipUnchanged,
           overlayOpen, autoSummary: s.autoSummary, slackMode: s.slackMode, sendHighlights: s.sendHighlights,
           sendSnippets: s.sendSnippets, sendAutoSummaries: s.sendAutoSummaries, keysRequirePanel: s.keysRequirePanel,
           maxContextChars: s.maxContextChars, summaryContextChars: s.summaryContextChars,
@@ -1042,6 +1187,10 @@ chrome.runtime.onMessage.addListener((msg, sender, reply) => {
         const patch = {};
         const w = Number(msg.width);
         if (msg.width != null && Number.isFinite(w)) patch.width = Math.round(Math.min(WIDTH_MAX, Math.max(WIDTH_MIN, w)));
+        if ('panelHeight' in msg) {
+          const h = Number(msg.panelHeight);
+          patch.panelHeight = msg.panelHeight === null ? null : (Number.isFinite(h) ? Math.round(Math.min(2400, Math.max(220, h))) : null);
+        }
         if (msg.dock === 'left' || msg.dock === 'right') patch.dock = msg.dock;
         const normPos = (p) => (p && Number.isFinite(Number(p.x)) && Number.isFinite(Number(p.y))
           ? { x: Math.round(Number(p.x)), y: Math.round(Number(p.y)) }
@@ -1054,6 +1203,40 @@ chrome.runtime.onMessage.addListener((msg, sender, reply) => {
           await chrome.storage.local.set({ settings: { ...(settings || {}), ...patch } });
         });
         return reply({ ok: true, ...patch });
+      }
+      case 'setDomainRule': {
+        const host = String(msg.host || '').toLowerCase().trim();
+        const mode = msg.mode === 'never' || msg.mode === 'manual' ? msg.mode : 'auto';
+        if (!host) return reply({ ok: false, error: 'missing host' });
+        let domainRules = {};
+        await withLock(async () => {
+          const { settings } = await chrome.storage.local.get('settings');
+          const cur = { ...(settings?.domainRules || {}) };
+          if (mode === 'auto') delete cur[host];
+          else cur[host] = mode;
+          domainRules = cur;
+          await chrome.storage.local.set({ settings: { ...(settings || {}), domainRules: cur } });
+        });
+        return reply({ ok: true, host, mode, domainRules });
+      }
+      case 'getPageSummary': {
+        const summary = msg.url ? await IDB.getPageSummary(msg.url).catch(() => null) : null;
+        return reply({ ok: true, summary });
+      }
+      case 'appendChatToObsidian': {
+        if (s.obsidianEnabled === false) return reply({ ok: false, error: 'Obsidian disabled' });
+        const res = await OBS.appendChatToObsidian(s, {
+          url: msg.url || '',
+          title: msg.title || '',
+          qaPairs: msg.qaPairs || []
+        }).catch((e) => ({ ok: false, error: e?.message || String(e) }));
+        return reply(res);
+      }
+      case 'revealDownload': {
+        if (msg.downloadId != null && chrome.downloads?.show) {
+          try { chrome.downloads.show(Number(msg.downloadId)); } catch { /* ignore */ }
+        }
+        return reply({ ok: true });
       }
       case 'hlList': {
         const key = hlKey(msg.key);
@@ -1163,6 +1346,22 @@ chrome.runtime.onMessage.addListener((msg, sender, reply) => {
       case 'exportAuditLog': {
         const items = await IDB.getAllAudit().catch(() => []);
         return reply({ ok: true, items });
+      }
+      case 'exportAuditNDJSON': {
+        const out = await IDB.exportAuditNDJSON({ maxItems: msg.maxItems || 1000 }).catch(() => ({ ndjson: '', count: 0 }));
+        return reply({ ok: true, ...out });
+      }
+      case 'searchKnowledgeBase': {
+        const results = await IDB.searchKnowledgeBase(msg.query || '', msg.limit || 25).catch(() => []);
+        return reply({ ok: true, results });
+      }
+      case 'getStorageStats': {
+        const stats = await IDB.getStorageStats().catch(() => ({}));
+        return reply({ ok: true, stats });
+      }
+      case 'pruneStorage': {
+        const res = await IDB.pruneOldData({ auditRetentionDays: s.auditRetentionDays }).catch(() => ({}));
+        return reply({ ok: true, ...res });
       }
       case 'getSettings':
         return reply({ settings: s, defaults: await getDefaults() });

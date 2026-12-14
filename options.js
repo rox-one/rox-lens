@@ -46,7 +46,7 @@ const DEFAULTS = (globalThis.RoxLensShared && globalThis.RoxLensShared.DEFAULTS)
 const $ = (id) => document.getElementById(id);
 const FIELDS = Object.keys(DEFAULTS);
 let effectiveDefaults = { ...DEFAULTS };
-let persistedUiState = { panelPos: null, pillPos: null };
+let persistedUiState = { panelPos: null, pillPos: null, panelHeight: null, domainRules: {} };
 let hookTouched = false;
 
 function setOut(el, ok, text) {
@@ -86,7 +86,9 @@ async function load() {
   const s = { ...DEFAULTS, ...(r.settings || {}) };
   persistedUiState = {
     panelPos: r.settings?.panelPos || null,
-    pillPos: r.settings?.pillPos || null
+    pillPos: r.settings?.pillPos || null,
+    panelHeight: r.settings?.panelHeight ?? null,
+    domainRules: r.settings?.domainRules || {}
   };
   for (const k of FIELDS) {
     const el = $(k);
@@ -98,6 +100,7 @@ async function load() {
   syncSlackBoxes();
   syncObsidianBoxes();
   refreshQueue();
+  refreshStorageStats();
 }
 
 function read() {
@@ -115,6 +118,7 @@ function read() {
   s.summaryContextChars = Math.min(400000, Math.max(8000, Number(s.summaryContextChars) || DEFAULTS.summaryContextChars));
   s.maxSubpages = Math.min(60, Math.max(0, Number(s.maxSubpages ?? DEFAULTS.maxSubpages)));
   s.maxParallelStreams = Math.min(8, Math.max(1, Number(s.maxParallelStreams) || DEFAULTS.maxParallelStreams));
+  s.auditRetentionDays = Math.min(3650, Math.max(1, Number(s.auditRetentionDays) || DEFAULTS.auditRetentionDays || 90));
   if (!['auto', 'dark', 'light'].includes(s.theme)) s.theme = DEFAULTS.theme;
   if (!['left', 'right'].includes(s.dock)) s.dock = DEFAULTS.dock;
   if (!['downloads', 'rest'].includes(s.obsidianMode)) s.obsidianMode = DEFAULTS.obsidianMode;
@@ -131,6 +135,8 @@ async function save(outEl = $('saveOut')) {
   changed.uiLayoutVersion = 2;
   if (persistedUiState.panelPos) changed.panelPos = persistedUiState.panelPos;
   if (persistedUiState.pillPos) changed.pillPos = persistedUiState.pillPos;
+  if (persistedUiState.panelHeight != null) changed.panelHeight = persistedUiState.panelHeight;
+  if (persistedUiState.domainRules && Object.keys(persistedUiState.domainRules).length) changed.domainRules = persistedUiState.domainRules;
   await chrome.storage.local.set({ settings: changed });
   try { await chrome.runtime.sendMessage({ type: 'settingsSaved' }); } catch (e) {}
   setOut(outEl, true, 'Сохранено');
@@ -174,8 +180,10 @@ $('slackWebhook').addEventListener('input', () => { hookTouched = true; });
 $('save').addEventListener('click', () => save());
 $('saveOverlay').addEventListener('click', () => save($('saveOverlayOut')));
 $('resetPos')?.addEventListener('click', async () => {
-  persistedUiState = { panelPos: null, pillPos: null };
-  await chrome.runtime.sendMessage({ type: 'setUi', panelPos: null, pillPos: null });
+  persistedUiState.panelPos = null;
+  persistedUiState.pillPos = null;
+  persistedUiState.panelHeight = null;
+  await chrome.runtime.sendMessage({ type: 'setUi', panelPos: null, pillPos: null, panelHeight: null });
   setOut($('saveOverlayOut'), true, 'Позиция сброшена');
 });
 
@@ -219,6 +227,56 @@ $('export').addEventListener('click', async () => {
   URL.revokeObjectURL(url);
 });
 
+async function refreshStorageStats() {
+  const el = $('storageStats');
+  if (!el) return;
+  try {
+    const r = await chrome.runtime.sendMessage({ type: 'getStorageStats' });
+    const st = r?.stats || {};
+    el.textContent = `страниц: ${st.pages ?? 0}, сводок: ${st.pageSummaries ?? 0}, подстраниц: ${st.subpages ?? 0}, аудит: ${st.auditLog ?? 0}`;
+  } catch { el.textContent = 'нет данных'; }
+}
+
+async function runKbSearch() {
+  const ul = $('kbResults');
+  if (!ul) return;
+  const query = ($('kbSearchInput')?.value || '').trim();
+  const r = await chrome.runtime.sendMessage({ type: 'searchKnowledgeBase', query, limit: 25 });
+  const results = r?.results || [];
+  ul.textContent = '';
+  if (!results.length) {
+    const li = document.createElement('li');
+    li.className = 'muted';
+    li.textContent = 'Ничего не найдено';
+    ul.appendChild(li);
+    return;
+  }
+  for (const item of results) {
+    const li = document.createElement('li');
+    li.style.margin = '4px 0';
+    const a = document.createElement('a');
+    a.href = item.url || '#';
+    a.target = '_blank';
+    a.rel = 'noopener noreferrer';
+    a.textContent = item.title || item.url || 'Без названия';
+    const meta = document.createElement('span');
+    meta.className = 'muted';
+    meta.textContent = ` · ${item.url || ''}${item.hasSummary ? ' · сводка ✓' : ''}${item.snippet ? ` — ${item.snippet}` : ''}`;
+    li.append(a, meta);
+    ul.appendChild(li);
+  }
+}
+
+$('kbSearchBtn')?.addEventListener('click', runKbSearch);
+$('kbSearchInput')?.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); runKbSearch(); } });
+$('pruneStorage')?.addEventListener('click', async () => {
+  await save();
+  const r = await chrome.runtime.sendMessage({ type: 'pruneStorage' });
+  const rem = r?.removed || {};
+  setOut($('pruneOut'), true, `Удалено: подстр. ${rem.subpages ?? 0}, аудит ${rem.auditLog ?? 0}, блобы ${rem.outboxBlobs ?? 0}`);
+  refreshStorageStats();
+});
+
 $('exportAuditLog').addEventListener('click', async () => {
   $('exportOut').textContent = 'выгружаю…';
   const r = await chrome.runtime.sendMessage({ type: 'exportAuditLog' });
@@ -228,6 +286,16 @@ $('exportAuditLog').addEventListener('click', async () => {
   a.click();
   URL.revokeObjectURL(url);
   setOut($('exportOut'), true, `Выгружено записей: ${items.length}`);
+});
+
+$('exportAuditNDJSON')?.addEventListener('click', async () => {
+  $('exportOut').textContent = 'выгружаю NDJSON…';
+  const r = await chrome.runtime.sendMessage({ type: 'exportAuditNDJSON', maxItems: 2000 });
+  const url = URL.createObjectURL(new Blob([r?.ndjson || ''], { type: 'application/x-ndjson' }));
+  const a = Object.assign(document.createElement('a'), { href: url, download: `lens-full-audit-${new Date().toISOString().slice(0, 10)}.ndjson` });
+  a.click();
+  URL.revokeObjectURL(url);
+  setOut($('exportOut'), true, `Выгружено NDJSON записей: ${r?.count ?? 0}`);
 });
 
 load();

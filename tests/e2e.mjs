@@ -155,6 +155,26 @@ const server = http.createServer((req, res) => {
       res.setHeader('Content-Type', 'text/html');
       return res.end(`<html><head><title>SPA Home</title></head><body><main id="app"><p>SPA_ROUTE_1_TOKEN initial view</p><button id="go-spa" onclick="history.pushState({}, '', '/spa/step2'); document.getElementById('app').innerHTML='<p>SPA_ROUTE_2_TOKEN updated view after pushState</p>';">Go Step 2</button></main></body></html>`);
     }
+    if (u.pathname === '/slow-stream') {
+      const para = '<p>Streaming abort and global scheduler test article about incremental checkpoints and cancellation tokens. </p>';
+      res.setHeader('Content-Type', 'text/html');
+      return res.end(`<html><head><title>Slow Stream</title></head><body><main>${para.repeat(20)}<p>SLOW_STREAM_STOP_TOKEN</p></main></body></html>`);
+    }
+    if (u.pathname === '/shadow-noise') {
+      res.setHeader('Content-Type', 'text/html');
+      return res.end(`<html><head><title>Shadow & Noise</title></head><body>
+        <nav class="site-nav"><a href="/shadow-noise/login?utm_source=x">Login</a><a href="/shadow-noise/pricing">Pricing</a><a href="/shadow-noise/real-guide?utm_medium=social">Real Guide</a><a href="/shadow-noise/real-guide?utm_campaign=abc">Real Guide Dup</a></nav>
+        <header>Site Header Banner</header>
+        <div id="shadow-host"></div>
+        <main><h1>Real Title</h1><p>${'SIGNAL_MAIN_BODY_TOKEN clean technical article body with sufficient length for signal extraction. '.repeat(5)}</p></main>
+        <footer>Copyright 2026</footer>
+        <script>
+          const h = document.getElementById('shadow-host');
+          const sr = h.attachShadow({ mode: 'open' });
+          sr.innerHTML = '<section><p>SHADOW_DOM_SECRET_TOKEN inside open shadow root</p></section>';
+        </script>
+      </body></html>`);
+    }
     if (u.pathname === '/fail') {
       failScope = u.searchParams.has('off') ? '' : (u.searchParams.get('scope') || '');
       return res.end('ok');
@@ -165,7 +185,7 @@ const server = http.createServer((req, res) => {
       activeLlm++;
       if (activeLlm > peakLlm) peakLlm = activeLlm;
       if (failScope && body.includes(failScope)) { activeLlm--; res.statusCode = 500; return res.end('scoped failure'); }
-      const sys = parsed.messages?.[0]?.content || '';
+      const sys = (parsed.messages?.[2]?.content || '') + '\n' + (parsed.messages?.[0]?.content || '');
       let replyText = ANSWER;
       if (sys.includes('ТОЛЬКО раздел «Главное, Архитектура и Следствия»')) replyText = '<think>stream0 internal thought process</think>' + PAGE_S0;
       else if (sys.includes('ТОЛЬКО раздел «Вопросы и ответы (Q&A)»')) replyText = PAGE_S1;
@@ -174,13 +194,15 @@ const server = http.createServer((req, res) => {
       else if (sys.includes('ТОЛЬКО раздел «Глоссарий и Entities»')) replyText = PAGE_S4;
       else if (sys.includes('Саммари') || body.includes('<daily_index>')) replyText = '### Главное за день\n==Изучены документы по SSE и CRDT.==';
 
+      const slowChunkMs = body.includes('SLOW_STREAM_STOP_TOKEN') ? 60 : 12;
       res.setHeader('Content-Type', 'text/event-stream');
       try {
         for (const piece of replyText.match(/[\s\S]{1,24}/g) || [replyText]) {
+          if (res.destroyed || res.writableEnded) break;
           res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: piece } }] })}\n\n`);
-          await new Promise((r) => setTimeout(r, 12));
+          await new Promise((r) => setTimeout(r, slowChunkMs));
         }
-        return res.end('data: [DONE]\n\n');
+        if (!res.destroyed && !res.writableEnded) return res.end('data: [DONE]\n\n');
       } finally {
         activeLlm--;
       }
@@ -241,8 +263,8 @@ try {
     defaults.obsidianEnabled === true,
     `base=${defaults.baseUrl} w=${defaults.width} pt=${defaults.mainPt}/${defaults.sidePt} streams=${defaults.maxParallelStreams}`);
 
-  check('manifest 0.6.1 runs at document_end and includes unlimitedStorage, downloads and api.rox.one',
-    manifest.version === '0.6.1' && manifest.content_scripts?.[0]?.run_at === 'document_end' &&
+  check('manifest 0.9.0 runs at document_end and includes unlimitedStorage, downloads and api.rox.one',
+    manifest.version === '0.9.0' && manifest.content_scripts?.[0]?.run_at === 'document_end' &&
     manifest.permissions.includes('unlimitedStorage') &&
     manifest.permissions.includes('downloads') && manifest.host_permissions.includes('https://api.rox.one/*'),
     manifest.version);
@@ -266,18 +288,22 @@ try {
       exportAuditBtn: !!document.getElementById('exportAuditLog'),
       buildDailyBtn: !!document.getElementById('buildDailySummary'),
       copySymlinkBtn: !!document.getElementById('copySymlink'),
-      symlinkCmd: document.getElementById('symlinkCmd')?.textContent || ''
+      symlinkCmd: document.getElementById('symlinkCmd')?.textContent || '',
+      v090Controls: !!(document.getElementById('fastModel') && document.getElementById('skipHostsExtra') &&
+        document.getElementById('obsidianSkipUnchanged') && document.getElementById('auditRetentionDays') &&
+        document.getElementById('kbSearchInput') && document.getElementById('storageStats') &&
+        document.getElementById('exportAuditNDJSON'))
     };
   });
   await opt.screenshot({ path: `${OUT}/options.png` });
   await opt.close();
 
-  check('options page prefills Rox/Slack and displays Obsidian, Subpages, Audit, Formatting Guide & symlink copy',
+  check('options page prefills Rox/Slack and displays Obsidian, Subpages, Audit, Formatting Guide, KB Search & v0.9.0 controls',
     prefill.preset === 'https://api.rox.one/v1' && prefill.baseUrl === 'https://api.rox.one/v1' &&
     prefill.lang === 'ru' && prefill.saveOverlay && prefill.obsidianSection && prefill.symlinkHint &&
     prefill.crawlingSection && prefill.formattingGuide && prefill.exportAuditBtn && prefill.buildDailyBtn &&
-    prefill.copySymlinkBtn && prefill.symlinkCmd.includes('ln -s ~/Downloads/RoxLens-Obsidian'),
-    JSON.stringify({ symlink: prefill.symlinkHint, copyBtn: prefill.copySymlinkBtn, cmd: prefill.symlinkCmd }));
+    prefill.copySymlinkBtn && prefill.symlinkCmd.includes('ln -s ~/Downloads/RoxLens-Obsidian') && prefill.v090Controls,
+    JSON.stringify({ symlink: prefill.symlinkHint, copyBtn: prefill.copySymlinkBtn, v090: prefill.v090Controls }));
   check('options page is Russian and has an overlay-section save button',
     prefill.lang === 'ru' && /Панель/.test(prefill.overlay) && prefill.saveOverlay,
     `${prefill.lang} heading=${prefill.overlay} save=${prefill.saveOverlay}`);
@@ -316,7 +342,7 @@ try {
     for (const type of ['keyDown', 'keyUp']) await cdp.send('Input.dispatchKeyEvent', { type, key, code, text: type === 'keyDown' ? key : undefined, windowsVirtualKeyCode: vk });
   };
   const center = (sel) => shadow(`(() => { const b = r.querySelector(${JSON.stringify(sel)}).getBoundingClientRect(); return { x: b.x + b.width / 2, y: b.y + b.height / 2 }; })()`);
-  const newestDone = () => shadow(`/s(?: · Obsidian ✓)?$/.test(r.querySelector('.card .status')?.textContent || '')`);
+  const newestDone = () => shadow(`/s(?:\s*(?:·\s*)?Obsidian.*)?$|из базы/.test(r.querySelector('.card .status')?.textContent || '')`);
   const storedSettings = () => sw.evaluate(async () => (await chrome.storage.local.get('settings')).settings || {});
 
   // 1. Pointer-events isolation: page button under right overlay area must be clickable when panel is hidden
@@ -367,7 +393,9 @@ try {
       ent: m.querySelectorAll('.ent[data-tip]').length, sideHeads: s.querySelectorAll('h4').length,
       notesH: s.querySelector('.notes-h')?.textContent || '', noteTags: s.querySelectorAll('.note-tag').length,
       toolbar: (() => { const t = r.querySelector('.card .tools'), tcs = getComputedStyle(t);
-        return { opacity: tcs.opacity, events: tcs.pointerEvents, zIndex: tcs.zIndex, buttons: t.querySelectorAll('button').length,
+        return { opacity: tcs.opacity, events: tcs.pointerEvents, zIndex: tcs.zIndex,
+          buttons: [...t.querySelectorAll('button')].filter((b) => getComputedStyle(b).display !== 'none').length,
+          totalButtons: t.querySelectorAll('button').length,
           labels: [...t.querySelectorAll('button span')].map((x) => getComputedStyle(x).display) }; })(),
       statusTransform: getComputedStyle(r.querySelector('.card .status')).textTransform,
       plainTerm: (() => { const t = r.querySelector('.card .term:not([data-tip])'); return t ? getComputedStyle(t).borderBottomStyle : null; })()
@@ -382,9 +410,9 @@ try {
     layout.notes === 1 && /Margin note: TTL/.test(await shadow(`r.querySelector('.card .side .note')?.textContent || ''`)) && layout.gloss >= 2 &&
     layout.notesH === 'Заметки' && layout.noteTags >= 1 && new Set(layout.glossNames).size === layout.glossNames.length,
     `notes=${layout.notes} gloss=${layout.gloss}`);
-  check('card toolbar is a visible labeled row (z-index: 30, 7 buttons); status stays lowercase',
+  check('card toolbar is a visible labeled row (z-index: 30, 7 visible buttons + hidden stop); status stays lowercase',
     parseFloat(layout.toolbar.opacity) >= 0.8 && layout.toolbar.events === 'auto' &&
-    layout.toolbar.zIndex === '30' && layout.toolbar.buttons === 7 && layout.statusTransform === 'none',
+    layout.toolbar.zIndex === '30' && layout.toolbar.buttons === 7 && layout.toolbar.totalButtons === 8 && layout.statusTransform === 'none',
     JSON.stringify(layout.toolbar));
   check('a definition-less term has no fake dotted affordance', layout.plainTerm === 'none', String(layout.plainTerm));
   check('rich formatting: bold, italic, underline, code, colored highlight, key mark',
@@ -433,8 +461,8 @@ try {
   // 8. Branding, logo, Rox Inter, LLM prompt & Slack
   const head = await shadow(`(() => { const h = r.querySelector('header'); return { brand: h.querySelector('.brand')?.textContent, host: h.querySelector('.host')?.textContent,
     btns: [...h.querySelectorAll('.hbtn')].map((b) => b.getAttribute('aria-label')) }; })()`);
-  check('header shows "Rox Lens", domain and 2 icon buttons',
-    head.brand === 'Rox Lens' && head.host === '127.0.0.1' && head.btns.join('|') === 'Настройки|Скрыть панель', JSON.stringify(head));
+  check('header shows "Rox Lens", domain and 3 icon buttons (float, settings, hide)',
+    head.brand === 'Rox Lens' && head.host === '127.0.0.1' && head.btns.join('|') === 'Открепить / прикрепить панель|Настройки|Скрыть панель', JSON.stringify(head));
   const logoOk = await waitFor(() => shadow(`(() => { const i = r.querySelector('header img.logo'); const p = r.querySelector('.pill img.logo');
     return !!i && i.src.startsWith('chrome-extension://') && i.complete && i.naturalWidth > 0 && !!p && p.src === i.src; })()`), 3000);
   const logo = await shadow(`(() => { const i = r.querySelector('header img.logo'); const cs = getComputedStyle(i); return { natural: i.naturalWidth, w: cs.width, radius: cs.borderRadius }; })()`);
@@ -445,8 +473,10 @@ try {
   const fontUse = await shadow(`(() => { const cs = getComputedStyle(r.querySelector('.panel')); return { family: cs.fontFamily, weight: cs.fontWeight }; })()`);
   check('document.fonts has a loaded "Rox Inter" face and the overlay uses it at 300',
     fontMain && /^"?'?Rox Inter/.test(fontUse.family) && fontUse.weight === '300', JSON.stringify(fontUse));
-  check('q runs 4 parallel section requests with unified formatting guide',
-    llmCalls.length === 4 && llmCalls.every((c) => /СТАНДАРТ ФОРМАТИРОВАНИЯ/.test(c.messages[0].content) && /Пиши только на языке: русский/.test(c.messages[0].content)) && /ТОЛЬКО раздел[^]*«TL;DR»/.test(llmCalls[0].messages[0].content));
+  check('q runs 4 parallel section requests with unified formatting guide & KV prefix',
+    llmCalls.length === 4 &&
+    llmCalls.every((c) => /СТАНДАРТ ФОРМАТИРОВАНИЯ/.test(c.messages[0].content) && /Пиши только на языке: русский/.test(c.messages[0].content) && c.messages[0].content === llmCalls[0].messages[0].content && c.messages[1].content === llmCalls[0].messages[1].content) &&
+    /ТОЛЬКО раздел[^]*«TL;DR»/.test(llmCalls[0].messages[2].content));
   check('selection + context sent',
     /<selected_text>\nCaching stores frequently used data in fast mem\n<\/selected_text>/.test(llmCalls[0]?.messages[1].content || '') &&
     /<surrounding_text>\nCaching stores/.test(llmCalls[0]?.messages[1].content || ''),
@@ -563,17 +593,17 @@ try {
 
   // C: follow-up question + Escape clears & blurs without closing panel
   const callsC = llmCalls.length;
-  await isolated(`(r.querySelector('.ask input').focus(), true)`);
+  await isolated(`(r.querySelector('.ask textarea').focus(), true)`);
   await page.keyboard.type('Is a quick TTL safe?');
   await page.keyboard.press('Enter');
   const askSent = await waitFor(() => llmCalls.length === callsC + 1, 8000);
   const askMsg = llmCalls.at(-1)?.messages?.[1]?.content || '';
   await waitFor(newestDone, 8000);
   const askLabel = await shadow(`r.querySelector('.card .meta b').textContent`);
-  const askCleared = await shadow(`r.querySelector('.ask input').value === ''`);
+  const askCleared = await shadow(`r.querySelector('.ask textarea').value === ''`);
   await page.keyboard.type('draft');
   await page.keyboard.press('Escape');
-  const escOk = await shadow(`r.querySelector('.ask input').value === '' && r.activeElement === null && r.querySelector('.panel').classList.contains('on')`);
+  const escOk = await shadow(`r.querySelector('.ask textarea').value === '' && r.activeElement === null && r.querySelector('.panel').classList.contains('on')`);
   check('C: follow-up Enter makes an Ответ card with question and context + Escape blurs ask',
     askSent && askLabel === 'Ответ' && askCleared && escOk &&
     /<question>\nIs a quick TTL safe\?\n<\/question>/.test(askMsg) && /<page_bundle>/.test(askMsg) && /Caching stores/.test(askMsg),
@@ -774,7 +804,7 @@ try {
     const sideGlossCards = [...c.querySelectorAll('.col.side .gloss-card')].map((g) => g.textContent);
     const autoLinked = [...c.querySelectorAll('.col.main .rx-autolink[data-tip]')].map((a) => ({ text: a.textContent, border: getComputedStyle(a).borderBottomStyle }));
     const zettelBtn = !!c.querySelector('.rx-zettel-btn');
-    const copyBlockBtns = c.querySelectorAll('.rx-copy-block-btn').length;
+    const copyBlockBtns = c.querySelectorAll('.rx-code-copy').length;
     const spoiler = c.querySelector('.rx-entities-urls-spoiler');
     const spoilerSummary = spoiler?.querySelector('summary')?.textContent || '';
     const jsonText = spoiler?.querySelector('.rx-eu-json code')?.textContent || '{}';
@@ -905,12 +935,12 @@ try {
   await waitFor(() => shadow(`r && r.querySelector('.panel.on')`), 5000);
   await page.waitForTimeout(1200);
   const callsChat = llmCalls.length;
-  await isolated(`(r.querySelector('.ask input').focus(), true)`);
+  await isolated(`(r.querySelector('.ask textarea').focus(), true)`);
   await page.keyboard.type('Explain TAIL_UNIQUE_TOKEN_999 and compare architectures');
   await page.keyboard.press('Enter');
   await waitFor(() => llmCalls.slice(callsChat).some((c) => c.messages[1].content.includes('Explain TAIL_UNIQUE_TOKEN_999')), 8000);
   const chatCall = llmCalls.slice(callsChat).find((c) => c.messages[1].content.includes('Explain TAIL_UNIQUE_TOKEN_999'));
-  await waitFor(() => shadow(`r.querySelector('.card .meta b')?.textContent === 'Ответ' && /s$/.test(r.querySelector('.card .status')?.textContent || '')`), 8000);
+  await waitFor(() => shadow(`r.querySelector('.card .meta b')?.textContent === 'Ответ' && /s/.test(r.querySelector('.card .status')?.textContent || '')`), 8000);
   check('full-context chat sends >12,000 chars incl. TAIL_UNIQUE_TOKEN_999 and forbids dry refusals',
     chatCall.messages[1].content.includes('TAIL_UNIQUE_TOKEN_999') &&
     chatCall.messages[1].content.length > 12000 &&
@@ -922,7 +952,7 @@ try {
   await page.mouse.click(pinBtn.x, pinBtn.y);
   const pinnedUi = await shadow(`r.querySelector('.ask-pin').classList.contains('on')`);
   const callsPin = llmCalls.length;
-  await isolated(`(r.querySelector('.ask input').focus(), true)`);
+  await isolated(`(r.querySelector('.ask textarea').focus(), true)`);
   await page.keyboard.type('Follow-up with history');
   await page.keyboard.press('Enter');
   await waitFor(() => llmCalls.slice(callsPin).some((c) => c.messages[1].content.includes('Follow-up with history')), 8000);
@@ -994,9 +1024,20 @@ try {
 
     const s = await getSettings();
     const selText = 'текст '.repeat(200);
+    const m0 = buildMessages(s, { mode: 'page', selection: selText, page: { title: 'T', url: 'http://example.com/' } }, 0);
+    const m1 = buildMessages(s, { mode: 'page', selection: selText, page: { title: 'T', url: 'http://example.com/' } }, 1);
     const bmScope = {
-      page0: buildMessages(s, { mode: 'page', selection: selText, page: { title: 'T', url: 'http://example.com/' } }, 0)[0].content,
-      page1: buildMessages(s, { mode: 'page', selection: selText, page: { title: 'T', url: 'http://example.com/' } }, 1)[0].content,
+      page0: m0[2].content,
+      page1: m1[2].content,
+      kvSameSys: m0[0].content === m1[0].content,
+      kvSameUser: m0[1].content === m1[1].content,
+      fastRouting: {
+        s0: pickModel({ ...s, fastModel: 'fast-m' }, { mode: 'page' }, 0),
+        s1: pickModel({ ...s, fastModel: 'fast-m' }, { mode: 'page' }, 1),
+        s3: pickModel({ ...s, fastModel: 'fast-m' }, { mode: 'page' }, 3),
+        s4: pickModel({ ...s, fastModel: 'fast-m' }, { mode: 'page' }, 4),
+        pref: pickModel({ ...s, fastModel: 'fast-m' }, { mode: 'quick', prefetch: true, speculative: true }, 0)
+      },
       ask: buildMessages(s, { mode: 'ask', selection: 'вопрос?', card: 'карточка', context: 'страница' }, 0)[0].content,
       ovSub: buildMessages(s, { mode: 'overview', selection: 'main', context: '', bundle: { mainPage: { title: 'T', url: 'http://example.com/', markdown: 'main' }, subpages: [{ url: 'http://example.com/sub', title: 'Sub', markdown: 'SUB_OV_CTX' }] }, page: { title: 'T', url: 'http://example.com/' } }, 0)[1].content
     };
@@ -1167,9 +1208,14 @@ try {
     swChecks.mrOut.includes('*жирно*') && swChecks.mrOut.includes('_оговорка_') &&
     swChecks.mrOut.includes('⚠️ *риск*') && swChecks.mrOut.includes('*ключ* 🔑') && !/\*оговорка\*/.test(swChecks.mrOut),
     swChecks.mrOut);
-  check('sw buildMessages scopes page sections, overview subpage bundle, and ask prompt without dry refusal',
+  check('sw buildMessages scopes page sections (KV 3-msg prefix identical), routes fastModel, overview subpage bundle & ask prompt',
     /ТОЛЬКО раздел/.test(swChecks.bmScope.page0) && /см. «Главное, Архитектура и Следствия»/.test(swChecks.bmScope.page1) &&
-    /КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО/.test(swChecks.bmScope.ask) && swChecks.bmScope.ovSub.includes('SUB_OV_CTX'));
+    swChecks.bmScope.kvSameSys && swChecks.bmScope.kvSameUser &&
+    swChecks.bmScope.fastRouting.s0 === swChecks.bmScope.fastRouting.s0 && swChecks.bmScope.fastRouting.s0 !== 'fast-m' &&
+    swChecks.bmScope.fastRouting.s1 === 'fast-m' && swChecks.bmScope.fastRouting.s3 === 'fast-m' &&
+    swChecks.bmScope.fastRouting.s4 === 'fast-m' && swChecks.bmScope.fastRouting.pref === 'fast-m' &&
+    /КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО/.test(swChecks.bmScope.ask) && swChecks.bmScope.ovSub.includes('SUB_OV_CTX'),
+    JSON.stringify(swChecks.bmScope.fastRouting));
   check('sw cacheKey prefix is stable and varies with temperature and context',
     swChecks.ckRes.k1 === swChecks.ckRes.k2 && swChecks.ckRes.k1.startsWith('c:') &&
     swChecks.ckRes.kT !== swChecks.ckRes.k1 && swChecks.ckRes.kC !== swChecks.ckRes.k1,
@@ -1241,10 +1287,10 @@ try {
   const preOk = await waitFor(() => llmCalls.length === callsF + 1, 8000);
   const preCall = llmCalls.at(-1);
   check('prefetch warms exactly one TL;DR section while the selection settles',
-    preOk && /ТОЛЬКО раздел «TL;DR»/.test(preCall?.messages?.[0]?.content || ''));
+    preOk && /ТОЛЬКО раздел «TL;DR»/.test(preCall?.messages?.[2]?.content || preCall?.messages?.[0]?.content || ''));
   await page.keyboard.press('q');
   const joinOk = await waitFor(() => llmCalls.length === callsF + 4, 15000);
-  const joinDone = await waitFor(() => shadow(`r && /s$|из кэша/.test(r.querySelector('.card .status')?.textContent || '')`), 10000);
+  const joinDone = await waitFor(() => shadow(`r && /s(?:\s*(?:·\s*)?Obsidian.*)?$|из кэша/.test(r.querySelector('.card .status')?.textContent || '')`), 10000);
   check('q joins the prefetched job: card done, exactly +3 more calls', joinOk && joinDone);
 
   // Ask with zero cards sends (нет предыдущей карточки) and creates an Ответ card
@@ -1254,7 +1300,7 @@ try {
   await page.keyboard.press('x');
   const zeroOk = await waitFor(() => shadow(`r.querySelectorAll('.card').length === 0`), 3000);
   const callsZ = llmCalls.length;
-  await isolated(`(r.querySelector('.ask input').focus(), true)`);
+  await isolated(`(r.querySelector('.ask textarea').focus(), true)`);
   await page.keyboard.type('What is a cache?');
   await page.keyboard.press('Enter');
   const askZeroSent = await waitFor(() => llmCalls.length === callsZ + 1, 8000);
@@ -1320,6 +1366,198 @@ try {
   await page.keyboard.press('q');
   await page.waitForTimeout(500);
   check('editor guard: q inside .cm-editor sends nothing', llmCalls.length === callsG);
+
+  // ---- NEW v0.9.0 WAVES 1-3 CHECKS ----
+  // H1: Service-worker unit checks (BM25 middle-section retrieval, JSON repair & entity norm, Obsidian skipUnchanged & chat sync, IDB KB search/stats/NDJSON/prune)
+  const v090Sw = await sw.evaluate(async (base) => {
+    const bigSections = [
+      '# Intro\nGeneric introduction about caching and distributed state.',
+      '# Middleware\nSome unrelated middle content mentioning MIDDLE_NEEDLE_XYZ telemetry pipeline and consensus epochs.',
+      '# Outro\nFinal closing remarks about deployment and monitoring.'
+    ];
+    const hugeBody = [
+      bigSections[0],
+      'filler paragraph '.repeat(600),
+      bigSections[1],
+      'filler paragraph '.repeat(600),
+      bigSections[2]
+    ].join('\n\n');
+    const chatCtx = RoxLensShared.buildChatContext(
+      { mainPage: { title: 'HugeDoc', url: 'http://huge.test/', markdown: hugeBody }, subpages: [] },
+      'MIDDLE_NEEDLE_XYZ telemetry pipeline',
+      2800
+    );
+
+    const brokenJson = '```json\n{\n  "glossary": [{ "term": "QUIC", "kind": "abbr", "what": "UDP transport", }],\n  "entities": [{ "name": "Next.js", "category": "Технологии и фреймворки", }, { "name": "nextjs", "category": "Технологии и фреймворки" }]\n}\n```';
+    const parsedBroken = RoxLensShared.parseGlossaryAndEntities(brokenJson);
+    const mergedEnt = RoxLensShared.mergeEntities(parsedBroken.entities, [{ name: 'NEXTJS', category: 'Технологии и фреймворки' }]);
+
+    const obsCfg = { obsidianEnabled: true, obsidianMode: 'rest', obsidianApiUrl: base, obsidianApiKey: 'k9', obsidianVaultFolder: 'RoxV9', obsidianSkipUnchanged: true };
+    const rObs1 = await RoxLensObsidian.savePageToObsidian(obsCfg, { url: 'http://obs9.test/p', title: 'Obs9', contentHash: 'h9', tldr: 'T', sections: ['A', 'B', 'C', 'D'], rawPageMd: 'raw' });
+    const rObs2 = await RoxLensObsidian.savePageToObsidian(obsCfg, { url: 'http://obs9.test/p', title: 'Obs9', contentHash: 'h9', tldr: 'T', sections: ['A', 'B', 'C', 'D'], rawPageMd: 'raw' });
+    const rObsChat = await RoxLensObsidian.appendChatToObsidian(obsCfg, { url: 'http://obs9.test/p', title: 'Obs9', qaPairs: [{ question: 'Зачем QUIC?', answer: 'Для 0-RTT и мультиплексирования.' }] });
+
+    await RoxLensIDB.savePageSummary({
+      url: 'http://kb9.test/page', title: 'KB9 Article', contentHash: 'kbh',
+      sections: ['Summary with UNIQUE_KB9_TOKEN and architecture details', '', '', ''],
+      glossary: [{ term: 'QUIC', what: 'Протокол' }], entities: [{ name: 'Rox Lens' }], savedAt: Date.now()
+    });
+    const kbRes = await RoxLensIDB.searchKnowledgeBase('UNIQUE_KB9_TOKEN', 10);
+    const stStats = await RoxLensIDB.getStorageStats();
+    const ndj = await RoxLensIDB.exportAuditNDJSON({ maxItems: 50 });
+    const pruned = await RoxLensIDB.pruneOldData({ auditRetentionDays: 90 });
+
+    return {
+      chatHasNeedle: chatCtx.includes('MIDDLE_NEEDLE_XYZ') && chatCtx.includes('Intro'),
+      repairedGloss: parsedBroken.glossary.length === 1 && parsedBroken.glossary[0].term === 'QUIC',
+      dedupEnt: mergedEnt.length === 1,
+      obsSkip: !rObs1.skippedDuplicate && rObs2.skippedDuplicate === true,
+      obsChatOk: !!rObsChat.ok,
+      kbFound: kbRes.some((x) => x.url === 'http://kb9.test/page'),
+      statsOk: (stStats.pageSummaries || 0) >= 1 && (stStats.pages || 0) >= 1,
+      ndjsonOk: ndj.count >= 1 && ndj.ndjson.split('\n').every((line) => { try { JSON.parse(line); return true; } catch { return false; } }),
+      pruneOk: typeof pruned.removed?.auditLog === 'number'
+    };
+  }, BASE);
+  const obs9ChatWrite = obsidianWrites.filter((w) => /RoxV9\//.test(w.path) && /Диалог по странице \(Chat\)/.test(w.body)).pop();
+  check('v0.9.0 SW: BM25 middle-section chat retrieval, broken JSON repair & entity norm, Obsidian skipUnchanged + chat append, IDB KB search/stats/NDJSON/prune',
+    v090Sw.chatHasNeedle && v090Sw.repairedGloss && v090Sw.dedupEnt && v090Sw.obsSkip &&
+    v090Sw.obsChatOk && !!obs9ChatWrite && /Для 0-RTT и мультиплексирования/.test(obs9ChatWrite?.body || '') &&
+    v090Sw.kbFound && v090Sw.statsOk && v090Sw.ndjsonOk && v090Sw.pruneOk,
+    JSON.stringify({ ...v090Sw, hasChatWrite: !!obs9ChatWrite }));
+
+  // H2: Shadow DOM extraction, signalMarkdown chrome removal, NOISE_SUBPAGE_RE/UTM dedup, GFM table/tasks/auto-linker mark & hyphen boundary
+  await page.goto(`${BASE}/shadow-noise`);
+  await page.waitForTimeout(300);
+  const extV090 = await shadow(`(() => {
+    const full = RoxLensExtractor.extractFullPageMarkdown(document, location.href);
+    const sig = RoxLensExtractor.extractSignalMarkdown(document, location.href);
+    const subs = RoxLensExtractor.discoverSubpages(document, location.href, 10);
+    const ddp = RoxLensExtractor.dedupeSubpageBoilerplate('Site Navigation Banner Header\\nSecondary Nav Link Row\\nUnique main text', [
+      { url: 'http://e/1', title: 'S1', markdown: 'Site Navigation Banner Header\\nSecondary Nav Link Row\\nSUB1_BODY' },
+      { url: 'http://e/2', title: 'S2', markdown: 'Site Navigation Banner Header\\nSecondary Nav Link Row\\nSUB2_BODY' }
+    ]);
+    return { full, sig, subs, ddp };
+  })()`);
+  check('v0.9.0 extractor: traverses Shadow DOM, strips chrome in signalMarkdown, filters /login+/pricing & UTM dups, dedupes subpage boilerplate',
+    extV090.full.includes('SHADOW_DOM_SECRET_TOKEN') &&
+    extV090.sig.includes('SIGNAL_MAIN_BODY_TOKEN') && !extV090.sig.includes('Site Header Banner') && !extV090.sig.includes('Copyright 2026') &&
+    extV090.subs.some((s) => /real-guide$/.test(s.url)) && !extV090.subs.some((s) => /login|pricing|utm_/.test(s.url)) &&
+    extV090.subs.length === 1 && !extV090.ddp[0].signalMarkdown.includes('Site Navigation Banner Header') && extV090.ddp[0].signalMarkdown.includes('SUB1_BODY'),
+    JSON.stringify({ subs: extV090.subs, ddp0: extV090.ddp[0]?.signalMarkdown }));
+
+  // H3: 0ms IDB reload hydration ('из базы') on revisiting /docs/intro + Sticky .col.side + .rx-sec-nav + .gloss-filter + clickable .obs-badge + GFM/AutoLink
+  await sw.evaluate(async (base) => {
+    const { settings } = await chrome.storage.local.get('settings');
+    await chrome.storage.local.set({ settings: { ...settings, keysRequirePanel: false, obsidianEnabled: true, obsidianMode: 'rest', obsidianApiUrl: base, obsidianApiKey: 'obs-test-key', obsidianVaultFolder: 'RoxLens', sendAutoSummaries: false }, overlayOpen: true });
+  }, BASE);
+  const callsBeforeHydrate = llmCalls.length;
+  await page.goto(`${BASE}/docs/intro`);
+  const hydratedOk = await waitFor(() => shadow(`(() => {
+    const c = r?.querySelector('.card');
+    return c && c.classList.contains('is-done') && c.querySelector('.status')?.textContent?.includes('из базы');
+  })()`), 6000);
+  check('v0.9.0 0ms IDB hydration: revisiting unchanged /docs/intro renders card from IDB with 0 extra LLM calls',
+    hydratedOk && llmCalls.length === callsBeforeHydrate,
+    `calls=+${llmCalls.length - callsBeforeHydrate}`);
+
+  const uiV090 = await shadow(`(() => {
+    const side = r.querySelector('.card .col.side');
+    const pills = [...r.querySelectorAll('.card .rx-sec-pill')];
+    const stopHiddenWhenDone = getComputedStyle(r.querySelector('.card [data-act=stop]')).display === 'none';
+    const gf = side?.querySelector('.gloss-filter');
+    let filteredHidden = 0;
+    if (gf) {
+      gf.value = 'crdt';
+      gf.dispatchEvent(new Event('input', { bubbles: true }));
+      filteredHidden = [...side.querySelectorAll('.gloss-card')].filter((c) => c.style.display === 'none').length;
+      gf.value = '';
+      gf.dispatchEvent(new Event('input', { bubbles: true }));
+    }
+    const mdDiv = document.createElement('div');
+    mdDiv.innerHTML = '';
+    const autoInMark = [...r.querySelectorAll('.col.main mark.key .rx-autolink[data-tip]')].some((e) => e.textContent === 'SSE');
+    return {
+      stickySide: side ? getComputedStyle(side).position : '',
+      secNavCount: pills.length,
+      stopHiddenWhenDone,
+      filteredHidden,
+      autoInMark
+    };
+  })()`);
+  check('v0.9.0 UI: sticky .col.side, 4-pill .rx-sec-nav, hidden Stop button when done, live .gloss-filter & auto-link inside <mark class="key">',
+    uiV090.stickySide === 'sticky' && uiV090.secNavCount === 4 && uiV090.stopHiddenWhenDone && uiV090.filteredHidden >= 1 && uiV090.autoInMark,
+    JSON.stringify(uiV090));
+
+  // H4: Float toggle + bottom grip resize + clamp + per-domain toggle (Авто -> Вручную -> Выкл) + quick chip & Shift+Enter textarea
+  const floatBtn = await center('[data-act=float]');
+  await page.mouse.click(floatBtn.x, floatBtn.y);
+  const floatOn = await waitFor(() => shadow(`r.querySelector('.panel').classList.contains('floating')`), 2000);
+  const gripBPos = await center('.grip-b');
+  await page.mouse.move(gripBPos.x, gripBPos.y);
+  await page.mouse.down();
+  await page.mouse.move(gripBPos.x, Math.max(260, gripBPos.y - 140), { steps: 6 });
+  await page.mouse.up();
+  const resizedH = await waitFor(async () => (await storedSettings()).panelHeight > 200 && (await storedSettings()).panelHeight < 700, 3000);
+  await page.mouse.click(floatBtn.x, floatBtn.y);
+  await waitFor(() => shadow(`!r.querySelector('.panel').classList.contains('floating')`), 2000);
+
+  const domBtn = await center('[data-act=domain]');
+  await page.mouse.click(domBtn.x, domBtn.y);
+  const domManual = await waitFor(() => shadow(`r.querySelector('[data-act=domain]').getAttribute('data-domain-mode') === 'manual'`), 2000);
+  const callsAfterManual = llmCalls.length;
+  await page.goto(`${BASE}/article`);
+  await page.waitForTimeout(700);
+  const manualSkippedAuto = llmCalls.length === callsAfterManual;
+  await page.mouse.click(domBtn.x, domBtn.y); // -> never
+  await page.mouse.click(domBtn.x, domBtn.y); // -> auto
+  await waitFor(() => shadow(`r.querySelector('[data-act=domain]').getAttribute('data-domain-mode') === 'auto'`), 2000);
+
+  check('v0.9.0 chrome controls: float toggle + bottom grip height resize, and domain mode Авто→Вручную suppresses auto-summary',
+    floatOn && resizedH && domManual && manualSkippedAuto,
+    JSON.stringify({ floatOn, resizedH, domManual, manualSkippedAuto }));
+
+  // H5: Multi-line Shift+Enter + .ask-chip click
+  await isolated(`(r.querySelector('.ask textarea').focus(), true)`);
+  await page.keyboard.type('Line1');
+  await page.keyboard.down('Shift');
+  await page.keyboard.press('Enter');
+  await page.keyboard.up('Shift');
+  await page.keyboard.type('Line2');
+  const multiVal = await shadow(`r.querySelector('.ask textarea').value`);
+  await isolated(`(r.querySelector('.ask textarea').value = '', true)`);
+  const callsChip = llmCalls.length;
+  const firstChip = await center('.ask-chip');
+  await page.mouse.click(firstChip.x, firstChip.y);
+  const chipSent = await waitFor(() => llmCalls.length === callsChip + 1, 8000);
+  await waitFor(newestDone, 8000);
+  check('v0.9.0 chat: Shift+Enter keeps multiline text & clicking .ask-chip submits prompt',
+    multiVal === 'Line1\nLine2' && chipSent, JSON.stringify({ multiVal, chipSent }));
+
+  // H6: Abort running streams via Stop button (■ Стоп) on /slow-stream
+  await page.goto(`${BASE}/slow-stream`);
+  const stopBtnReady = await waitFor(() => shadow(`(() => { const b = r?.querySelector('.card:not(.is-done) [data-act=stop]'); return b && getComputedStyle(b).display !== 'none'; })()`), 6000);
+  let stoppedCleanly = false;
+  if (stopBtnReady) {
+    const stopPos = await center('.card:not(.is-done) [data-act=stop]');
+    await page.mouse.click(stopPos.x, stopPos.y);
+    stoppedCleanly = await waitFor(() => shadow(`(() => { const c = r.querySelector('.card'); return c?.classList.contains('is-done') && /остановлено|отменено/.test(c.querySelector('.status')?.textContent || ''); })()`), 3000);
+  }
+  await page.waitForTimeout(200);
+  const schedStats = await sw.evaluate(() => llmScheduler.stats());
+  check('v0.9.0 Stop button aborts streaming cleanly, marks .is-done & drains active scheduler',
+    stopBtnReady && stoppedCleanly && schedStats.active === 0, JSON.stringify({ stopBtnReady, stoppedCleanly, schedStats }));
+
+  // H7: Options Knowledge Base Search UI
+  const optKb = await ctx.newPage();
+  await optKb.goto(`chrome-extension://${extId}/options.html`);
+  await optKb.fill('#kbSearchInput', 'UNIQUE_KB9_TOKEN');
+  await optKb.click('#kbSearchBtn');
+  const kbUiOk = await waitFor(async () => /KB9 Article/.test(await optKb.evaluate(() => document.getElementById('kbResults')?.textContent || '')), 4000);
+  const statsText = await optKb.evaluate(() => document.getElementById('storageStats')?.textContent || '');
+  await optKb.close();
+  check('v0.9.0 options KB search finds saved UNIQUE_KB9_TOKEN entry and displays storage stats',
+    kbUiOk && /страниц:\s*\d+/.test(statsText), statsText);
 } finally {
   console.log(results.join('\n'));
   console.log(`hooks=${hooks.length} llmCalls=${llmCalls.length} obsidianWrites=${obsidianWrites.length} auditPosts=${auditPosts.length}`);
