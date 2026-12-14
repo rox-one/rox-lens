@@ -53,7 +53,8 @@ RoxLens/ (or Downloads/RoxLens-Obsidian/)
 │   ├── _Daily_Summary.md
 │   └── <domain>/
 │       ├── _Domain_Index.md
-│       └── <HH-mm>_<clean-url-slug>.md   # revisited same-day URLs update in place & increment visit_count
+│       ├── <HH-mm>_<clean-url-slug>.md        # revisited same-day URLs update in place & increment visit_count
+│       └── <HH-mm>_<clean-url-slug>.source.md # auto-split raw archive when combined note > 1.5 MB (chunked .source.partN.md in downloads mode)
 └── Zettelkasten/
     └── YYYY-MM-DD_<note-slug>.md
 ```
@@ -91,4 +92,4 @@ Requires `npm i` (`playwright`):
 ```bash
 node tests/e2e.mjs
 ```
-Runs Chromium with the unpacked extension against a local fake LLM, Slack webhook, Slack Bot API, Obsidian Local REST API, and Audit webhook server, verifying all 60 checks covering extraction, SPA routes, subpage crawl, 5-stream synthesis, auto-linker & 3-block tooltips, pointer-events & `.is-folded` clickability, zero-truncation Slack, Obsidian daily/domain sync + Zettelkasten + daily summary, full-context chat, and backward-compatible hotkeys/highlights/queue flows.
+Runs Chromium with the unpacked extension against a local fake LLM, Slack webhook, Slack Bot API, Obsidian Local REST API, and Audit webhook server, verifying all 96 checks covering IndexedDB origin isolation, delayed subpage crawl sync, >1.5 MB Obsidian `.source.md` split, extraction, SPA routes, 5-stream synthesis, auto-linker & 3-block tooltips, pointer-events & `.is-folded` clickability, zero-truncation Slack, Obsidian daily/domain sync + Zettelkasten + daily summary, full-context chat, and backward-compatible hotkeys/highlights/queue/retry/resize/font/theme flows.

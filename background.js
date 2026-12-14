@@ -105,6 +105,8 @@ function buildMessages(s, req, sectionIndex) {
     parts.push(`<page_bundle>\n${pageBundleText}\n</page_bundle>`);
   } else if (req.mode === 'daily') {
     parts.push(`<daily_index>\n${String(req.selection || '').slice(0, max)}\n</daily_index>`);
+  } else if (req.mode === 'overview' && !req.context && req.bundle?.subpages?.length) {
+    parts.push(`<page_bundle>\n${S.buildPageContext(req.bundle, max)}\n</page_bundle>`);
   } else {
     if (req.context && req.context !== req.selection) {
       parts.push(`<surrounding_text>\n${String(req.context).slice(0, Math.min(16000, max))}\n</surrounding_text>`);
